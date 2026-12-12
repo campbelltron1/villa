@@ -140,18 +140,27 @@ def test_swap_on_cpu_without_onednn(monkeypatch):
     assert speed_up_3d_convs_on_mps(_Net(), "cpu") == 4
 
 
-def test_cpu_unfold_bytes_matches_conv_output_size(monkeypatch):
+@pytest.mark.parametrize("kwargs, columns", [
+    (dict(kernel_size=3, padding=1), 2 * 6 * 27),
+    (dict(kernel_size=3, padding=1, groups=3), 2 * 6 * 27),
+    (dict(kernel_size=3, padding=1, groups=6), 2 * 6 * 27),
+    (dict(kernel_size=(3, 1, 5), stride=(2, 1, 1), padding=(1, 0, 2)), 2 * 6 * 15),
+    (dict(kernel_size=3, dilation=2, padding=2, groups=3), 2 * 27),
+    (dict(kernel_size=1), 0),
+    (dict(kernel_size=1, groups=3), 2 * 6),
+    (dict(kernel_size=1, padding=1), 2 * 6),
+    (dict(kernel_size=1, stride=2), 2 * 6),
+])
+def test_cpu_unfold_bytes_matches_conv_output_size(monkeypatch, kwargs, columns):
     monkeypatch.setattr(torch.backends.mkldnn, "is_available", lambda: False)
-    for kwargs in CONV_CASES:
-        conv = nn.Conv3d(**kwargs)
-        x = torch.randn(2, kwargs["in_channels"], 7, 6, 5)
-        y = conv(x)
-        taps = conv.kernel_size[0] * conv.kernel_size[1] * conv.kernel_size[2]
-        want = 2 * conv.in_channels // conv.groups * taps * y[0, 0].numel() * 4
-        assert cpu_conv3d_unfold_bytes(conv, x) == want, kwargs
-        assert cpu_conv3d_unfold_bytes(conv, x[0]) == want // 2, kwargs  # unbatched
+    conv = nn.Conv3d(6, 6, **kwargs)
+    x = torch.randn(2, 6, 7, 6, 5)
+    want = columns * conv(x)[0, 0].numel() * x.element_size()
+    assert cpu_conv3d_unfold_bytes(conv, x) == want
+    unbatched = want if conv.dilation != (1, 1, 1) else want // 2
+    assert cpu_conv3d_unfold_bytes(conv, x[0]) == unbatched
     monkeypatch.setattr(torch.backends.mkldnn, "is_available", lambda: True)
-    assert cpu_conv3d_unfold_bytes(nn.Conv3d(4, 4, 3), torch.randn(1, 4, 8, 8, 8)) == 0
+    assert cpu_conv3d_unfold_bytes(conv, x) == 0
 
 
 @pytest.mark.parametrize("onednn, grad, limit, expect_2d", [

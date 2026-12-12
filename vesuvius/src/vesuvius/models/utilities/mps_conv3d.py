@@ -10,16 +10,14 @@ MPS runs natively:
 * ``ConvTranspose3d`` whose kernel equals its stride (the U-Net upsampling layer) as one ``einsum`` and a
   reshape, since each input voxel then writes its own disjoint output block.
 
+On CPUs without oneDNN, a 64-channel 3x3x3 convolution on a 64^3 crop can allocate 1.7 GiB just to unfold its
+input. In inference, :func:`speed_up_3d_convs_on_mps` also enables the 2-D form on those CPUs for layers whose
+unfold buffer would exceed ``CPU_UNFOLD_LIMIT_BYTES``.
+
 The modules keep their class hierarchy (``isinstance(m, nn.Conv3d)`` still holds), their parameters (the same
 objects, so an optimizer built before the swap keeps working) and their ``state_dict`` keys, so checkpoints
-load and save unchanged.
-
-PyTorch builds without oneDNN (every macOS arm64 wheel) run a CPU ``nn.Conv3d`` by first unfolding its input
-into a ``channels * kd * kh * kw`` by ``output voxels`` matrix: 1.7 GiB for one 64-channel 3x3x3 layer on a 64^3
-crop. On such a CPU the swapped ``Conv3d`` therefore also uses the 2-D form in inference, when that matrix would
-pass ``CPU_UNFOLD_LIMIT_BYTES``; :func:`speed_up_3d_convs_on_mps` swaps there too. On any other device, and for
-smaller layers, the swapped modules run PyTorch's own kernels. Set ``VESUVIUS_MPS_NATIVE_CONV3D=1`` to skip the
-swap.
+load and save unchanged. On any other device the swapped modules run PyTorch's own kernels. Set
+``VESUVIUS_MPS_NATIVE_CONV3D=1`` to skip the swap.
 """
 from __future__ import annotations
 
@@ -35,6 +33,28 @@ ENV_KEEP_NATIVE = "VESUVIUS_MPS_NATIVE_CONV3D"
 STACK_LIMIT_BYTES = 256 * 2**20
 CHUNK_BYTES = 64 * 2**20
 CPU_UNFOLD_LIMIT_BYTES = 256 * 2**20
+
+
+def cpu_conv3d_unfold_bytes(conv: nn.Conv3d, x: torch.Tensor) -> int:
+    """Estimate the peak CPU unfold buffer for PyTorch's Conv3d kernels without oneDNN."""
+    if torch.backends.mkldnn.is_available() or x.numel() == 0:
+        return 0
+
+    if conv.dilation != (1, 1, 1):
+        # slow_conv_dilated3d reuses a buffer for one sample and one group at a time.
+        channels = conv.in_channels // conv.groups
+    elif (conv.kernel_size == conv.stride == (1, 1, 1) and conv.padding == (0, 0, 0) and conv.groups == 1):
+        return 0  # slow_conv3d can view the input directly.
+    else:
+        # slow_conv3d unfolds the entire batch before splitting it into groups.
+        batch = x.shape[0] if x.dim() == 5 else 1
+        channels = batch * conv.in_channels
+
+    out_voxels = 1
+    for n, k, s, p, d in zip(x.shape[-3:], conv.kernel_size, conv.stride, conv.padding, conv.dilation):
+        out_voxels *= max(0, (n + 2 * p - d * (k - 1) - 1) // s + 1)
+    taps = conv.kernel_size[0] * conv.kernel_size[1] * conv.kernel_size[2]
+    return channels * taps * out_voxels * x.element_size()
 
 
 def conv3d_as_conv2d(conv: nn.Conv3d, x: torch.Tensor, stack_limit_bytes: int = STACK_LIMIT_BYTES) -> torch.Tensor:
@@ -131,29 +151,16 @@ def conv_transpose3d_by_blocks(conv: nn.ConvTranspose3d, x: torch.Tensor) -> tor
     return y.squeeze(0) if unbatched else y
 
 
-def cpu_conv3d_unfold_bytes(conv: nn.Conv3d, x: torch.Tensor) -> int:
-    """Bytes of the matrix PyTorch's CPU ``Conv3d`` unfolds ``x`` into when it has no oneDNN; 0 when it has."""
-    if torch.backends.mkldnn.is_available():
-        return 0
-    b = x.shape[0] if x.dim() == 5 else 1
-    out_voxels = 1
-    for n, k, s, p, d in zip(x.shape[-3:], conv.kernel_size, conv.stride, conv.padding, conv.dilation):
-        out_voxels *= max(0, (n + 2 * p - d * (k - 1) - 1) // s + 1)
-    taps = conv.kernel_size[0] * conv.kernel_size[1] * conv.kernel_size[2]
-    return b * conv.in_channels // conv.groups * taps * out_voxels * x.element_size()
-
-
 class MPSConv3d(nn.Conv3d):
-    """``nn.Conv3d`` that runs :func:`conv3d_as_conv2d` on MPS, and in inference on a CPU without oneDNN when
-    PyTorch's kernel would unfold its input into more than ``CPU_UNFOLD_LIMIT_BYTES``; PyTorch's kernel elsewhere."""
+    """Choose between native Conv3d and :func:`conv3d_as_conv2d` as described in the module docstring."""
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        if x.device.type == "mps" or (
-            x.device.type == "cpu" and not torch.is_grad_enabled()
-            and cpu_conv3d_unfold_bytes(self, x) > CPU_UNFOLD_LIMIT_BYTES
-        ):
+        if (x.device.type == "cpu" and not torch.is_grad_enabled()
+                and cpu_conv3d_unfold_bytes(self, x) > CPU_UNFOLD_LIMIT_BYTES):
             return conv3d_as_conv2d(self, x)
-        return super().forward(x)
+        if x.device.type != "mps":
+            return super().forward(x)
+        return conv3d_as_conv2d(self, x)
 
 
 class MPSConvTranspose3d(nn.ConvTranspose3d):
