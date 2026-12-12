@@ -94,6 +94,7 @@ def conv3d_as_conv2d(conv: nn.Conv3d, x: torch.Tensor, stack_limit_bytes: int = 
         # view of the chunk.
         plane_bytes = b * c * h * w * x.element_size()
         n = d_out if xd.is_contiguous() else max(1, min(stack_limit_bytes, CHUNK_BYTES) // (plane_bytes * sd))
+        single_cpu = b == 1 and x.device.type == "cpu" and not torch.is_grad_enabled()
         y, out_dtype = None, None
         for o0 in range(0, d_out, n):
             o1 = min(d_out, o0 + n)
@@ -118,8 +119,15 @@ def conv3d_as_conv2d(conv: nn.Conv3d, x: torch.Tensor, stack_limit_bytes: int = 
                     y = yk.to(acc_dtype)
                     continue
                 if y is None:
-                    y = yk.new_zeros(d_out * b, *yk.shape[1:], dtype=acc_dtype)
+                    if single_cpu:
+                        # With no batch to fold into depth, a [D, C, H, W] view of [C, D, H, W] lets the
+                        # final permute return contiguous output without copying the whole volume.
+                        y = yk.new_zeros(yk.shape[1], d_out, *yk.shape[2:], dtype=acc_dtype).transpose(0, 1)
+                    else:
+                        y = yk.new_zeros(d_out * b, *yk.shape[1:], dtype=acc_dtype)
                 y[lo * b:hi * b].add_(yk)
+                if single_cpu:
+                    del yk  # Release this tap before allocating the next conv2d workspace.
         if y is None:  # every tap reads only padding
             # One zero plane keeps the input and weight in the graph and lets conv2d apply autocast.
             zero = x[:, :, :0].sum(dim=2)

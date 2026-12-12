@@ -83,6 +83,28 @@ def test_depth_tap_conv_gradients_match():
         torch.testing.assert_close(alt.bias.grad, conv.bias.grad)
 
 
+def test_single_sample_cpu_inference_avoids_full_output_copy(monkeypatch):
+    torch.manual_seed(0)
+    conv = nn.Conv3d(4, 6, 3, padding=1, groups=2)
+    x = torch.randn(1, 4, 9, 10, 11)
+    want = conv(x)
+    contiguous = torch.Tensor.contiguous
+    copies = []
+
+    def track_copy(t, *args, **kwargs):
+        result = contiguous(t, *args, **kwargs)
+        if t.shape == want.shape and result.data_ptr() != t.data_ptr():
+            copies.append(t.numel())
+        return result
+
+    monkeypatch.setattr(torch.Tensor, "contiguous", track_copy)
+    with torch.inference_mode():
+        got = conv3d_as_conv2d(conv, x, stack_limit_bytes=0)
+    torch.testing.assert_close(got, want)
+    assert got.is_contiguous()
+    assert not copies
+
+
 @pytest.mark.parametrize("bias", [False, True])
 def test_per_tap_all_padding_keeps_gradients_and_autocast_dtype(bias):
     # The only input plane is at index 0. Both taps sample odd indices at every output depth.
