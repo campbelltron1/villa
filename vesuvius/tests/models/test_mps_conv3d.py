@@ -83,6 +83,21 @@ def test_depth_tap_conv_gradients_match():
         torch.testing.assert_close(alt.bias.grad, conv.bias.grad)
 
 
+@pytest.mark.parametrize("bias", [False, True])
+def test_per_tap_all_padding_keeps_gradients_and_autocast_dtype(bias):
+    # The only input plane is at index 0. Both taps sample odd indices at every output depth.
+    conv = nn.Conv3d(4, 6, (2, 3, 3), stride=(2, 1, 1), padding=(3, 1, 1), dilation=(2, 1, 1),
+                     groups=2, bias=bias)
+    x = torch.randn(2, 4, 1, 6, 7, requires_grad=True)
+    inputs = (x, *conv.parameters())
+    want = conv(x)
+    got = conv3d_as_conv2d(conv, x, stack_limit_bytes=0)
+    torch.testing.assert_close(got, want)
+    torch.testing.assert_close(torch.autograd.grad(got.sum(), inputs), torch.autograd.grad(want.sum(), inputs))
+    with torch.no_grad(), torch.autocast("cpu", dtype=torch.bfloat16):
+        torch.testing.assert_close(conv3d_as_conv2d(conv, x, stack_limit_bytes=0), conv(x))
+
+
 class _Net(nn.Module):
     def __init__(self):
         super().__init__()

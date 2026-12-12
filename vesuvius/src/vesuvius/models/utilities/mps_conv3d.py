@@ -121,10 +121,11 @@ def conv3d_as_conv2d(conv: nn.Conv3d, x: torch.Tensor, stack_limit_bytes: int = 
                     y = yk.new_zeros(d_out * b, *yk.shape[1:], dtype=acc_dtype)
                 y[lo * b:hi * b].add_(yk)
         if y is None:  # every tap reads only padding
-            h_out = (h + 2 * padding[0] - dilation[0] * (conv.kernel_size[1] - 1) - 1) // stride[0] + 1
-            w_out = (w + 2 * padding[1] - dilation[1] * (conv.kernel_size[2] - 1) - 1) // stride[1] + 1
-            y = x.new_zeros(d_out * b, conv.out_channels, h_out, w_out)
-        if conv.bias is not None:
+            # One zero plane keeps the input and weight in the graph and lets conv2d apply autocast.
+            zero = x[:, :, :0].sum(dim=2)
+            plane = F.conv2d(zero, conv.weight[:, :, 0].contiguous(), conv.bias, stride, padding, dilation, conv.groups)
+            y = plane.repeat(d_out, 1, 1, 1)
+        elif conv.bias is not None:
             y.add_(conv.bias.view(1, -1, 1, 1))
         if out_dtype is not None and y.dtype != out_dtype:
             y = y.to(out_dtype)
