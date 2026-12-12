@@ -16,9 +16,9 @@ load and save unchanged. On any other device the swapped modules run PyTorch's o
 ``VESUVIUS_MPS_NATIVE_CONV3D=1`` to skip the swap.
 
 Which ``Conv3d`` form is faster depends on the macOS version: MPS's native 3-D convolution comes from MPSGraph, which
-ships with the OS, and on macOS 26 it beats the 2-D form on many layers. So in inference (gradients off, not
+ships with the OS, and on macOS 26 it beats the 2-D form on many layers. In MPS inference (gradients off, not
 compiled) each swapped ``Conv3d`` times both forms once for every new input shape and dtype and keeps the faster one
-for that shape. Training and compiled models always use the 2-D form. Set ``VESUVIUS_MPS_CONV3D_AUTOTUNE=0`` to
+for that shape. On MPS, training and compiled models use the 2-D form. Set ``VESUVIUS_MPS_CONV3D_AUTOTUNE=0`` to
 always use the 2-D form.
 """
 from __future__ import annotations
@@ -160,11 +160,7 @@ def _autotune(conv: nn.Conv3d, x: torch.Tensor) -> tuple[str, torch.Tensor]:
 
 
 class MPSConv3d(nn.Conv3d):
-    """``nn.Conv3d`` that runs :func:`conv3d_as_conv2d` on MPS and PyTorch's kernel elsewhere.
-
-    In inference on MPS it times both forms on the first call with each new input shape and dtype and keeps the
-    faster (see the module docstring).
-    """
+    """Choose between native Conv3d and :func:`conv3d_as_conv2d` as described in the module docstring."""
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         if x.device.type != "mps":
