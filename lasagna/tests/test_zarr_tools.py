@@ -163,9 +163,10 @@ def test_threshold_mask_is_written_and_applied(tmp_path):
     keep[:4] = True
     mask = tmp_path / "mask.zarr"
     zarr_threshold_masks._write_mask_zarr(out_path=mask, keep_mask=keep, source_path=Path("source"), scale_zyx=(1.0, 1.0, 1.0),
-                                          z_range_full=(0, 8), z_range_array=(0, 8))
+                                          source_array_z=8, z_range_full=(0, 8), z_range_array=(0, 8))
     written = open_zarr(mask)
     np.testing.assert_array_equal(written[...], keep.astype(np.uint8) * 255)
+    assert written.attrs["source_array_z"] == 8
     assert written.attrs["mask_values"] == {"masked_out": 0, "keep": 255}
     assert written.compressor["id"] == "zlib"
 
@@ -183,6 +184,60 @@ def test_threshold_mask_is_written_and_applied(tmp_path):
     missing = zarr_threshold_masks._missing_chunk_mask_for_slab(
         array_path=sparse, shape=(8, 8, 8), chunks=(4, 4, 4), z_range=(0, 8), channel=None)
     np.testing.assert_array_equal(missing, ~keep)
+
+
+def test_threshold_mask_rejects_prefix_before_writing(tmp_path, monkeypatch):
+    # Half the Z planes looks like a valid 2x resampling, even for a crop.
+    source = tmp_path / "source"
+    mask = tmp_path / "mask"
+    shape = (2, 8, 4, 4)
+    ZarrWriter.create(source, shape=shape, chunks=shape, dtype=np.uint8)[:] = 1
+    monkeypatch.setattr(sys, "argv", [
+        "zarr_threshold_masks.py", "create", str(source), "--device", "cpu", "--z-range", "0,4",
+        "--zarr-output", str(mask), "-o", str(tmp_path / "vis"), "--jpg-step-full", "0",
+        "--empty-threshold", "2", "--grow-iterations", "0",
+    ])
+    zarr_threshold_masks.main()
+    written = open_zarr(mask)
+    assert written.shape == (4, 4, 4)
+    assert written.attrs["z_range_array"] == [0, 4]
+
+    grad = tmp_path / "grad"
+    ZarrWriter.create(grad, shape=shape[1:], chunks=(4, 4, 4), dtype=np.uint8)[:] = 7
+    with pytest.raises(ValueError, match="full Z"):
+        zarr_threshold_masks._apply_external_keep_mask(
+            grad_level_path=grad, mask=written, mask_channel=None, workers=2)
+    np.testing.assert_array_equal(open_zarr(grad)[...], 7)
+
+
+@pytest.mark.parametrize("z_range", [[2, 6], [0, 4]])
+def test_threshold_mask_rejects_legacy_crop(tmp_path, monkeypatch, z_range):
+    monkeypatch.chdir(tmp_path)
+    grad = tmp_path / "grad"
+    ZarrWriter.create(grad, shape=(8, 4, 4), chunks=(4, 4, 4), dtype=np.uint8)[:] = 7
+    path = tmp_path / "mask"
+    mask = ZarrWriter.create(path, shape=(4, 4, 4), chunks=(4, 4, 4), dtype=np.uint8)
+    # Older masks only identify prefix crops if the source is the target itself.
+    mask.attrs.put({"z_range_array": z_range, "source_zarr": "grad" if z_range[0] == 0 else "other"})
+    with pytest.raises(ValueError, match="full Z"):
+        zarr_threshold_masks._apply_external_keep_mask(
+            grad_level_path=grad, mask=open_zarr(path), mask_channel=None, workers=1)
+    np.testing.assert_array_equal(open_zarr(grad)[...], 7)
+
+
+@pytest.mark.parametrize("attrs", [{}, {"z_range_array": [0, 4]}, {"z_range_array": [0, 4], "source_array_z": 4}])
+def test_threshold_mask_allows_complete_lower_resolution(tmp_path, attrs):
+    grad = tmp_path / "grad"
+    ZarrWriter.create(grad, shape=(8, 4, 4), chunks=(4, 4, 4), dtype=np.uint8)[:] = 7
+    path = tmp_path / "mask"
+    mask = ZarrWriter.create(path, shape=(4, 4, 4), chunks=(4, 4, 4), dtype=np.uint8)
+    mask.attrs.put(attrs)
+    mask[1:3] = 255
+    zarr_threshold_masks._apply_external_keep_mask(
+        grad_level_path=grad, mask=open_zarr(path), mask_channel=None, workers=1)
+    expected = np.zeros((8, 4, 4), dtype=np.uint8)
+    expected[2:6] = 7
+    np.testing.assert_array_equal(open_zarr(grad)[...], expected)
 
 
 def test_fitted_labels_and_channel_statistics_read_vc_reader_stores(tmp_path, monkeypatch, capsys):

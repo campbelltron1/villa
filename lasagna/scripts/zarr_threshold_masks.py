@@ -576,6 +576,7 @@ def _write_mask_zarr(
     out_path: Path,
     keep_mask: np.ndarray,
     source_path: Path,
+    source_array_z: int,
     scale_zyx: tuple[float, float, float],
     z_range_full: tuple[int, int],
     z_range_array: tuple[int, int],
@@ -591,6 +592,7 @@ def _write_mask_zarr(
     )
     out.attrs.put({
         "source_zarr": str(source_path),
+        "source_array_z": source_array_z,
         "scale_zyx": [float(v) for v in scale_zyx],
         "z_range_full": [int(v) for v in z_range_full],
         "z_range_array": [int(v) for v in z_range_array],
@@ -774,6 +776,22 @@ def _apply_external_keep_mask(
 
     target_shape = tuple(int(v) for v in grad_shape_all)
     source_shape = tuple(int(v) for v in mask_shape[-3:])
+    # A Z crop can look like a complete mask at a coarser power-of-two scale.
+    mask_z = source_shape[0]
+    attrs = mask.attrs
+    z_range = attrs.get("z_range_array", [0, mask_z])
+    source_z = attrs.get("source_array_z")
+    # For older masks the target itself can supply the missing source depth.
+    if source_z is None and "z_range_array" in attrs:
+        source = attrs.get("source_zarr")
+        if isinstance(source, str) and Path(source).absolute() == grad_level_path.absolute():
+            source_z = target_shape[0]
+    if z_range != [0, mask_z] or (source_z is not None and source_z != mask_z):
+        raise ValueError(
+            f"maskout requires the full Z extent of the source array (z_range_array={z_range}, "
+            f"source_array_z={source_z}, mask_z={mask_z}). Recreate the mask without --z-range."
+        )
+
     mappings = [_axis_power2_mapping(s, d) for s, d in zip(source_shape, target_shape)]
     print(
         f"[maskout] grad_mag_shape={target_shape} mask_shape={source_shape} "
@@ -989,16 +1007,17 @@ def run_create(args: argparse.Namespace) -> None:
             raise ValueError(f"--channel {args.channel} out of range for shape={arr.shape}")
         channel = args.channel
     scale_zyx = _infer_zyx_scale(arr, array_path)
+    array_z = int(arr.shape[-3])
     z_range_full = args.z_range
     if z_range_full is None:
         z_range_full = _default_full_z_range(
-            array_z=int(arr.shape[-3]),
+            array_z=array_z,
             scale_z=scale_zyx[0],
         )
     z_range_array = _full_z_range_to_array(
         z_range_full,
         scale_z=scale_zyx[0],
-        array_z=int(arr.shape[-3]),
+        array_z=array_z,
     )
 
     print(
@@ -1051,6 +1070,7 @@ def run_create(args: argparse.Namespace) -> None:
             out_path=args.zarr_output,
             keep_mask=keep_mask,
             source_path=array_path,
+            source_array_z=array_z,
             scale_zyx=scale_zyx,
             z_range_full=z_range_full,
             z_range_array=z_range_array,
@@ -1111,7 +1131,7 @@ def run_create(args: argparse.Namespace) -> None:
 
 def add_maskout_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--lasagna-json", required=True, type=Path, help="Lasagna .lasagna.json manifest to update in place.")
-    parser.add_argument("--mask-zarr", required=True, type=Path, help="3D uint8 mask zarr; 0 masks out, nonzero keeps.")
+    parser.add_argument("--mask-zarr", required=True, type=Path, help="Full-volume uint8 mask zarr; 0 masks out, nonzero keeps.")
     parser.add_argument("--mask-array", default=None, help="Optional array key below --mask-zarr.")
     parser.add_argument("--mask-channel", type=int, default=0, help="Channel index for 4D CZYX mask arrays.")
     parser.add_argument("--workers", type=int, default=0, help="Pyramid rebuild workers (default: CPU count).")
