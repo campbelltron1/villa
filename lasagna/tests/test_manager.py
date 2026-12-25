@@ -1220,6 +1220,31 @@ def test_fiberlet_inputs_accept_compact_runs(tmp_path):
         resolve_fiberlet_inputs(config, "fiber-source", "normal-source")
 
 
+def test_published_normal_group_retry(tmp_path, monkeypatch):
+    manifest = {
+        "version": 2, "source_to_base": 1.0, "base_shape_zyx": [100, 80, 60],
+        "groups": {
+            name: {"channels": [name], "zarr": f"{name}.ome.zarr/4", "scaledown": 4}
+            for name in ("grad_mag", "nx", "ny")
+        },
+    }
+    base = "https://example.invalid/normals"
+    valid = json.dumps({"shape": [7, 5, 4], "chunks": [64, 64, 64], "dtype": "|u1"}).encode()
+    served = {f"{base}/{group['zarr']}/.zarray": valid for group in manifest["groups"].values()}
+    served[base + "/ny.ome.zarr/4/.zarray"] = b"{"
+    monkeypatch.setattr(manager_fiberlets, "_remote_bytes", served.__getitem__)
+
+    validate = manager_fiberlets._validate_remote_group_descriptors
+    with pytest.raises(ValueError, match="invalid JSON"):
+        validate(manifest, directory=tmp_path, artifact_url=base)
+    assert not list(tmp_path.rglob(".zarray"))
+
+    served[base + "/ny.ome.zarr/4/.zarray"] = valid
+    validate(manifest, directory=tmp_path, artifact_url=base)
+    served.clear()
+    validate(manifest, directory=tmp_path, artifact_url=base)
+
+
 @pytest.mark.parametrize("shape,chunks,error", [
     ([3, 25, 20, 15], [3, 64, 64, 64], None),
     ([2, 25, 20, 15], [2, 64, 64, 64], "whole chunks"),
@@ -1246,7 +1271,11 @@ def test_published_compact_normal_caches_beside_its_marker(tmp_path, monkeypatch
     if error is not None:
         with pytest.raises(ValueError, match=error):
             manager_fiberlets._published_dependency(config, record)
-        return
+        # Retry the same publication after the server corrects the descriptor.
+        served[base + "/sd2/2/.zarray"] = json.dumps({
+            "shape": [3, 25, 20, 15], "chunks": [3, 64, 64, 64], "dtype": "|u1",
+        }).encode()
+        requests.clear()
     normal = manager_fiberlets._published_dependency(config, record)
     assert normal["manifest"]["version"] == 3
     path = normal["manifest_path"]

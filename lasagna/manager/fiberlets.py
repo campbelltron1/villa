@@ -466,6 +466,7 @@ def _validate_remote_group_descriptors(
     # Schema v3 packs a resolution's channels into one CZYX array.
     packed = manifest.get("version") == 3
     seen: set[str] = set()
+    pending: list[tuple[Path, bytes]] = []
     for name, group in manifest.get("groups", {}).items():
         if not isinstance(group, dict):
             raise ValueError(f"published normal group {name!r} must be an object")
@@ -496,7 +497,7 @@ def _validate_remote_group_descriptors(
                 raise RuntimeError(
                     f"cannot resolve published normal Zarr descriptor {descriptor_url}: {error}"
                 ) from error
-            _atomic_bytes(descriptor_path, raw)
+            pending.append((descriptor_path, raw))
         try:
             descriptor = json.loads(raw)
         except (UnicodeDecodeError, json.JSONDecodeError) as error:
@@ -534,6 +535,10 @@ def _validate_remote_group_descriptors(
                 raise ValueError(
                     f"published normal Zarr shape is incompatible with base_shape_zyx: {descriptor_url}"
                 )
+
+    # If any group fails validation, a retry must fetch the full set of missing descriptors.
+    for descriptor_path, raw in pending:
+        _atomic_bytes(descriptor_path, raw)
 
 
 def _prepare_published_manifest(

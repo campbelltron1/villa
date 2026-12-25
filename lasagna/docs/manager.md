@@ -298,10 +298,12 @@ For a published normal, the manager uses VC3D's existing open-data cache layout:
 `<cache_dir>/open_data/lasagna/<sample>/<volume>/<identity>/`. The identity is
 VC3D's deterministic identity of the canonical remote artifact URL, model,
 Lasagna version, source-to-base mapping, and parent shape; it is not a manifest
-content hash. The manager downloads only the small root manifest and writes the
-standard `lasagna-remote.json` descriptor there. The native reader then fetches
-only required normal Zarr chunks into that same persistent lazy cache and reuses
-them across manager jobs and VC3D; it does not bulk-prefetch the prediction.
+content hash. The manager downloads the root manifest and missing Zarr array
+descriptors. It validates all groups before caching new descriptors and writing
+the standard `lasagna-remote.json` marker. A retry after a validation failure
+fetches missing descriptors again and leaves existing files in place.
+The native reader fetches only the required normal Zarr chunks into that same
+persistent cache and reuses them across manager jobs and VC3D.
 Shell completion reads only the cached catalogue and never performs network I/O.
 Resolution is strict: a missing `public-read` origin, malformed or mismatched
 cache marker, changed manifest hash on resume, incompatible catalogue/manifest
