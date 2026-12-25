@@ -128,10 +128,10 @@ def _open_zarr_array(path: Path, **options):
 	obj = open_node(path, **options)
 	if not isinstance(obj, ZarrGroup):
 		return obj
-	keys = sorted(str(k) for k in obj.keys())
-	numeric = [k for k in keys if k.isdigit()]
-	if numeric:
-		return obj[numeric[0]]
+	levels = [key for key in obj.array_keys() if key.isdecimal()]
+	if levels:
+		return obj.array(min(levels, key=int))
+	keys = obj.keys()
 	if len(keys) == 1 and not isinstance(obj[keys[0]], ZarrGroup):
 		return obj[keys[0]]
 	raise ValueError(f"{path} is a zarr group; pass a concrete array or numeric OME-Zarr level")

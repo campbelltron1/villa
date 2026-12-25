@@ -172,6 +172,28 @@ def test_holescan_validates_only_selected_paths(tmp_path):
     ]
 
 
+def test_holescan_scans_finest_numeric_level(tmp_path):
+    root = tmp_path / "run.ome.zarr"
+    create_group(root)
+    data = np.ones((16, 16, 16), dtype=np.uint8)
+    data[7:9, 4:12, 4:12] = 0
+    ZarrWriter.create(root / "2", shape=data.shape, chunks=(16, 4, 4), dtype=np.uint8)[:] = data
+    ZarrWriter.create(root / "10", shape=(1, 1, 1), chunks=(1, 1, 1), dtype=np.uint8)[:] = 1
+
+    findings = holescan.scan_path(root)
+    assert [(f.z0, f.z1) for f in findings] == [(7, 9)] * 4
+    assert holescan.scan_path(root / "10") == []
+
+
+def test_holescan_skips_numeric_subgroups_and_preserves_level_key(tmp_path):
+    root = tmp_path / "run.ome.zarr"
+    create_group(root)
+    create_group(root / "0")
+    ZarrWriter.create(root / "02", shape=(4, 4, 4), chunks=(4, 4, 4), dtype=np.uint8)
+
+    assert Path(holescan._open_zarr_array(root).location) == root / "02"
+
+
 def test_holescan_lists_only_stored_chunks_of_the_channel(tmp_path):
     array = ZarrWriter.create(tmp_path / "v.zarr", shape=(2, 8, 8, 8), chunks=(1, 4, 4, 4), dtype=np.uint8)
     array[0, 0:4, 0:4, 4:8] = 1
