@@ -158,6 +158,23 @@ def test_holescan_lists_only_stored_chunks_of_the_channel(tmp_path):
     assert holescan._stored_chunk_coords(holescan.ScanTarget("b", tmp_path / "v.zarr", channel_index=1), reader) == {(1, 0, 0)}
 
 
+@pytest.mark.parametrize("shape, scale", [
+    ((8, 6, 5), [4, 2, 3]),
+    ((2, 8, 6, 5), [1, 4, 2, 3]),
+    ((2, 8, 6, 5), [4, 2, 3]),
+])
+def test_threshold_mask_uses_spatial_ome_scale(tmp_path, shape, scale):
+    root = tmp_path / "run.ome.zarr"
+    dataset = {"path": "0", "coordinateTransformations": [{"type": "scale", "scale": scale}]}
+    create_group(root, attrs={"multiscales": [{"datasets": [dataset]}]})
+    ZarrWriter.create(root / "0", shape=shape, chunks=shape, dtype=np.uint8)
+
+    arr, path = zarr_threshold_masks._open_zarr_array(root, None)
+    zyx = zarr_threshold_masks._infer_zyx_scale(arr, path)
+    assert zyx == (4, 2, 3)
+    assert zarr_threshold_masks._full_z_range_to_array((8, 12), scale_z=zyx[0], array_z=shape[-3]) == (2, 3)
+
+
 def test_threshold_mask_is_written_and_applied(tmp_path):
     keep = np.zeros((8, 8, 8), dtype=bool)
     keep[:4] = True

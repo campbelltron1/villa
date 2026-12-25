@@ -110,7 +110,8 @@ def _scale_from_ome_parent(array_path: Path) -> tuple[float, float, float] | Non
                     continue
                 scale = transform.get("scale")
                 if isinstance(scale, (list, tuple)) and len(scale) >= 3:
-                    return float(scale[0]), float(scale[1]), float(scale[2])
+                    # Both ZYX and CZYX end with the three spatial axes.
+                    return float(scale[-3]), float(scale[-2]), float(scale[-1])
     return None
 
 
