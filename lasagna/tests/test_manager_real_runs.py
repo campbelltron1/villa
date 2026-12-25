@@ -29,6 +29,13 @@ def _run_path(name: str) -> Path:
     return path
 
 
+def _prediction_provenance(run: Path) -> dict:
+    record = json.loads((run / "metadata.json").read_text())
+    # Older manager runs use the same default as resolve_fiberlet_inputs.
+    path = record.get("artifacts", {}).get("provenance", "artifacts/inference.json")
+    return json.loads((run / path).read_text())
+
+
 def test_existing_fiber_and_normal_inputs(tmp_path: Path) -> None:
     fiber_path = _run_path("LAS_MANAGER_TEST_FIBER_RUN")
     normal_path = _run_path("LAS_MANAGER_TEST_NORMAL_RUN")
@@ -38,18 +45,20 @@ def test_existing_fiber_and_normal_inputs(tmp_path: Path) -> None:
         output_dir=str(fiber_path.parent), cache_dir=str(tmp_path), snapshot_dirs=roots,
         model_dir=str(tmp_path / "models"),
     )
-    # Historical bundles predate mandatory registered repository identity.
-    # Register their exact checkpoints in the temporary test model directory;
-    # never modify the production snapshots or their sidecars.
-    snapshots = index_snapshots(config, write_cache=False)
+    # Only unresolved inputs need a local checkpoint to obtain an Atlas ID.
+    snapshots = None
     for run in (fiber_path, normal_path):
-        record = json.loads((run / "metadata.json").read_text())
-        provenance = json.loads((run / record["artifacts"]["provenance"]).read_text())
-        model = provenance["model"]
-        if model.get("model_identifier"):
-            snapshot = next(item for item in snapshots if item.sha256 == model["sha256"])
-            import_snapshot(config, snapshot.path, run=model["run"],
-                            model_identifier=model["model_identifier"])
+        model = _prediction_provenance(run)["model"]
+        if model.get("atlas_model_id") or not model.get("model_identifier"):
+            continue
+        if snapshots is None:
+            snapshots = index_snapshots(config, write_cache=False)
+        digest = model["sha256"].lower()
+        snapshot = next((item for item in snapshots if item.sha256 == digest), None)
+        if snapshot is None:
+            raise ValueError(f"No matching checkpoint for {run.name} in LAS_MANAGER_TEST_SNAPSHOT_DIRS")
+        import_snapshot(config, snapshot.path, run=model["run"],
+                        model_identifier=model["model_identifier"])
     fiber, normal = resolve_fiberlet_inputs(config, fiber_path.name, normal_path.name)
     assert fiber["source"]["sample_id"] == normal["source"]["sample_id"]
     assert fiber["source"]["volume_id"] == normal["source"]["volume_id"]
@@ -80,18 +89,19 @@ def test_existing_checkpoint_import_preserves_publication_identity(tmp_path: Pat
     checkpoint = os.environ.get("LAS_MANAGER_TEST_SNAPSHOT")
     if not checkpoint:
         pytest.skip("set LAS_MANAGER_TEST_SNAPSHOT to test checkpoint import")
-    record = json.loads((run / "metadata.json").read_text())
-    provenance = json.loads((run / record["artifacts"]["provenance"]).read_text())
+    provenance = _prediction_provenance(run)
     config = ManagerConfig(model_dir=str(tmp_path / "models"), cache_dir=str(tmp_path / "cache"))
     model = provenance["model"]
     imported = import_snapshot(
         config, checkpoint, run=model["run"], model_identifier=model["model_identifier"],
     )
-    assert imported.sha256 == model["sha256"]
+    assert imported.sha256 == model["sha256"].lower()
     assert imported.model_identifier == model["model_identifier"]
-    assert resolve_model_id(config, provenance).endswith("-lasagna")
-    # Indexing a second, byte-identical source copy must not create an ambiguity.
-    from lasagna.manager.snapshots import index_snapshots
+    model_id = resolve_model_id(config, provenance)
+    assert model_id.endswith("-lasagna")
 
+    # Indexing a second, byte-identical source copy must not create an ambiguity.
     with_source = replace(config, snapshot_dirs=(str(Path(checkpoint).parent),))
-    assert len(index_snapshots(with_source)) == 1
+    copies = [item for item in index_snapshots(with_source) if item.selector == imported.selector]
+    assert copies == [imported]
+    assert resolve_model_id(with_source, provenance) == model_id
