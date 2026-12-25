@@ -217,12 +217,20 @@ def _completion_script(
     if shell == "bash":
         function_name = function_name or "_las_manager_complete"
         script = r'''@FUNCTION@() {
-  local cur="${COMP_WORDS[COMP_CWORD]}"
-  local lines value description
-  lines="$( @COMMAND@ _complete-argv "${COMP_WORDS[@]:1}" 2>/dev/null)"
+  local raw word lines value description
+  local -a words=()
+  for raw in "${COMP_WORDS[@]:1}"; do
+    # Readline keeps backslashes in COMP_WORDS. Undo them without evaluating shell input.
+    IFS= read word <<< "$raw" || word="$raw"
+    words+=("$word")
+  done
+  local cur="${words[COMP_CWORD-1]}"
+  lines="$( @COMMAND@ _complete-argv "${words[@]}" 2>/dev/null)"
   COMPREPLY=()
   while IFS=$'\t' read -r value description; do
-    [[ -n "$value" && "$value" == "$cur"* ]] && COMPREPLY+=("$value")
+    [[ -n "$value" && "$value" == "$cur"* ]] || continue
+    printf -v value '%q' "$value"
+    COMPREPLY+=("$value")
   done <<< "$lines"
 }
 @REGISTER@'''

@@ -365,8 +365,10 @@ keeps additive providers under the adjacent `las_manager` user-data tree. The
 loader resolves the external `las_manager` selected by the current `PATH` and
 dispatches only to that exact registered executable. Activating another
 registered venv switches completion automatically; deleted venv providers are
-ignored. Open a new shell after installation, or source the printed loader
-path once in the current shell.
+ignored. Bash escapes spaces in suggested names so each selector stays one
+argument. To refresh a previously installed provider after upgrading, rerun
+`las_manager completion install` in that venv. Open a new shell after installation
+or source the printed loader path once in the current shell.
 
 For temporary Bash setup or for Zsh, generate shell setup directly:
 

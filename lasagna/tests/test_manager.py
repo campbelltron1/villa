@@ -370,6 +370,23 @@ def test_completion_scripts_cover_registry_and_dynamic_selectors():
             assert '"${words[@]:2}"' in script
 
 
+def test_bash_completion_keeps_spaced_selectors_as_one_argument():
+    script = _completion_script("bash") + r"""
+las_manager() {
+  [[ "$1" == _complete-argv && "$4" == 'fiber input' && "$5" == "$prefix" ]] || return 1
+  printf '%s\tcompleted\n' 'archive Paris 4'
+}
+for prefix in 'arch' 'archive P'; do
+  COMP_WORDS=(las_manager fiberlet run 'fiber\ input' "${prefix// /\\ }")
+  COMP_CWORD=4
+  _las_manager_complete
+  printf '%s\n' "${COMPREPLY[@]}"
+done
+"""
+    result = subprocess.run(["bash", "-c", script], check=True, text=True, capture_output=True)
+    assert result.stdout.splitlines() == [r"archive\ Paris\ 4"] * 2
+
+
 def _fake_las_manager(path: Path, value: str) -> Path:
     path.parent.mkdir(parents=True)
     identity = provider_id(path)
