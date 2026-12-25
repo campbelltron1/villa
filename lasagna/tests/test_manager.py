@@ -676,6 +676,14 @@ def test_hidden_contextual_completion_transports_option_tokens(monkeypatch, caps
     assert capsys.readouterr().out.splitlines() == ["fiber3d\toption value"]
 
 
+@pytest.mark.parametrize("tail", [["--", ""], ["--", "--threads", "8", ""], ["help"]])
+def test_completion_keeps_backend_and_help_tokens_as_data(monkeypatch, capsys, tail):
+    monkeypatch.setenv("LAS_MANAGER_CONFIG", "/does/not/exist")
+    words = ["inference", "run", "model", "volume", "--no-prefetch", *tail]
+    assert main(["_complete-argv", *words]) == 0
+    assert capsys.readouterr().out == ""
+
+
 def test_contextual_completion_discovers_only_local_scales(tmp_path, monkeypatch):
     from lasagna.manager import completion
     from lasagna.manager.prefetch import volume_cache_root

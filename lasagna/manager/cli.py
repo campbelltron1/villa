@@ -471,11 +471,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         backend_args: list[str] = []
         parse_list = list(args_list)
-        if "--" in parse_list:
-            separator = parse_list.index("--")
-            backend_args = parse_list[separator + 1:]
-            parse_list = parse_list[:separator]
-        parse_list = _rewrite_contextual_help(parse_list)
+        # The completion provider needs the literal words, including "--" and "help".
+        if parse_list[:1] != ["_complete-argv"]:
+            if "--" in parse_list:
+                separator = parse_list.index("--")
+                backend_args = parse_list[separator + 1:]
+                parse_list = parse_list[:separator]
+            parse_list = _rewrite_contextual_help(parse_list)
         args = _parser().parse_args(_expand_command(parse_list))
         if args.command == "config" and args.config_command == "init":
             print(initialize_config(force=args.force))
