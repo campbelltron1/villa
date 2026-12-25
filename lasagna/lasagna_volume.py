@@ -51,9 +51,18 @@ class ChannelGroup:
 		channels = d.get("channels")
 		if not _valid_channels(channels):
 			raise ValueError(f"{label} channels must be a non-empty list of non-empty strings")
+		# Keep integer strings and integral floats readable without truncating fractional levels.
+		raw = d.get("scaledown")
+		error = f"{label} scaledown must be an integer from 0 to 30"
+		try:
+			level = int(raw)
+		except (TypeError, ValueError, OverflowError):
+			raise ValueError(error) from None
+		if isinstance(raw, bool) or (isinstance(raw, float) and raw != level) or not 0 <= level <= 30:
+			raise ValueError(error)
 		return ChannelGroup(
 			zarr_path=str(d["zarr"]),
-			scaledown=int(d["scaledown"]),
+			scaledown=level,
 			channels=channels.copy(),
 		)
 
