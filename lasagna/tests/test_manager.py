@@ -385,9 +385,10 @@ def _fake_las_manager(path: Path, value: str) -> Path:
 
 
 def test_completion_install_dispatches_to_path_selected_venv(tmp_path, monkeypatch):
-    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
-    first = _fake_las_manager(tmp_path / "venv-a" / "bin" / "las_manager", "alpha-volume")
-    second = _fake_las_manager(tmp_path / "venv-b" / "bin" / "las_manager", "beta-volume")
+    home = tmp_path / "manager home"
+    monkeypatch.setenv("XDG_DATA_HOME", str(home / "data"))
+    first = _fake_las_manager(home / "venv-a" / "bin" / "las_manager", "alpha-volume")
+    second = _fake_las_manager(home / "venv-b" / "bin" / "las_manager", "beta-volume")
     for executable in (first, second):
         identity = provider_id(executable)
         provider = _completion_script(
@@ -397,24 +398,27 @@ def test_completion_install_dispatches_to_path_selected_venv(tmp_path, monkeypat
         loader = install_bash_completion(executable, provider)
 
     registry = json.loads(
-        (tmp_path / "data/las_manager/completions/bash/providers.json").read_text(encoding="utf-8")
+        (home / "data/las_manager/completions/bash/providers.json").read_text(encoding="utf-8")
     )
     assert set(registry.values()) == {str(first), str(second)}
     subprocess.run(["bash", "-n", str(loader)], check=True)
 
-    script = f'''source {loader!s}
-PATH={first.parent}
+    script = r'''source "$1"
+PATH="$2"
 COMP_WORDS=(las_manager volume prefetch "")
 COMP_CWORD=3
 _las_manager_completion_dispatch
-printf 'first=%s\\n' "${{COMPREPLY[*]}}"
-PATH={second.parent}
+printf 'first=%s\n' "${COMPREPLY[*]}"
+PATH="$3"
 COMP_WORDS=(las_manager volume prefetch "")
 COMP_CWORD=3
 _las_manager_completion_dispatch
-printf 'second=%s\\n' "${{COMPREPLY[*]}}"
+printf 'second=%s\n' "${COMPREPLY[*]}"
 '''
-    completed = subprocess.run(["bash", "-c", script], check=True, text=True, capture_output=True)
+    completed = subprocess.run(
+        ["bash", "-c", script, "bash", loader, first.parent, second.parent],
+        check=True, text=True, capture_output=True,
+    )
     assert completed.stdout.splitlines() == ["first=alpha-volume", "second=beta-volume"]
 
     before = loader.read_bytes()
