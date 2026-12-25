@@ -265,6 +265,8 @@ class LasagnaVolume:
 			raise ValueError("v3 requires groups")
 		names = []
 		for name, group in groups.items():
+			if not isinstance(group, dict):
+				raise ValueError("invalid v3 resolution group")
 			n = group.get("scaledown")
 			if type(n) is not int or not 0 <= n <= 30 or name != f"sd{n}" or group.get("zarr") != f"sd{n}/{n}":
 				raise ValueError("invalid v3 resolution group")

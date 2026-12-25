@@ -919,6 +919,15 @@ def _compact_manifest(channels: list[str]) -> dict:
     }
 
 
+@pytest.mark.parametrize("group", [None, [], "sd2/2", False, 2, {}])
+def test_published_compact_normal_rejects_invalid_group(group):
+    manifest = _compact_manifest(["grad_mag", "nx", "ny"])
+    manifest["groups"]["sd2"] = group
+    raw = json.dumps({"lasagna": manifest}).encode()
+    with pytest.raises(ValueError, match="invalid v3 resolution group"):
+        manager_fiberlets._decode_published_manifest(raw, url="https://example.org/run.zarr/.zattrs")
+
+
 def _completed_prediction_run(
     config: ManagerConfig, *, name: str, kind: str, channels: list[str],
     sample_id: str = "PHerc0001", volume_id: str = "20260101000001", compact: bool = False,
