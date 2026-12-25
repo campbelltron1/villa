@@ -163,7 +163,7 @@ def _managed_run_candidates(
                 f"{record.get('status', '-')} "
                 f"{volume.get('sample_id', '-')}/{volume.get('volume_id', '-')}"
             )
-            result.append(_candidate(record.get("run_name", path.name), detail))
+            result.append(_candidate(path.name, detail))
         return result
     except (FileNotFoundError, RuntimeError, ValueError, OSError):
         return []
@@ -298,7 +298,7 @@ def contextual_candidates(config, words: Sequence[str]) -> list[tuple[str, str]]
                 client = Tmux()
                 records = [item for item in records if item[1].get("tmux_session") and client.has_session(item[1]["tmux_session"])]
             candidates = [
-                _candidate(record.get("run_name", path.name), str(record.get("status", "-")))
+                _candidate(path.name, str(record.get("status", "-")))
                 for path, record in records
             ]
         except (FileNotFoundError, RuntimeError, ValueError, OSError):

@@ -586,6 +586,23 @@ def test_contextual_completion_commands_options_and_values(tmp_path, monkeypatch
     assert values(["inference", "run", "snap", "vol", "2", "--", "anything"]) == []
 
 
+def test_run_completion_uses_current_directory_after_rename(tmp_path, capsys):
+    config = configured(tmp_path)
+    run = Path(config.output_dir) / "original"
+    run.mkdir(parents=True)
+    atomic_json(run / "metadata.json", {
+        "run_name": run.name, "artifact_kind": "fiber3d-prediction", "status": "completed",
+    })
+    moved = run.rename(run.with_name("archived"))
+
+    for words in (["fiberlet", "run", "arc"], ["open-data", "validate", "arc"]):
+        selectors = [value for value, _ in contextual_candidates(config, words)]
+        assert selectors == [moved.name]
+        assert manager_cli.resolve_run(config, selectors[0])[0] == moved
+    manager_cli._complete(config, "inference", "arc")
+    assert capsys.readouterr().out.splitlines() == ["archived\tcompleted"]
+
+
 def test_hidden_contextual_completion_transports_option_tokens(monkeypatch, capsys):
     monkeypatch.setenv("LAS_MANAGER_CONFIG", "/does/not/exist")
     assert main(["_complete-argv", "snapshot", "ls", "--backend", "f"]) == 0

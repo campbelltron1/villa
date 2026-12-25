@@ -268,8 +268,8 @@ def _complete(config, kind: str, prefix: str) -> None:
                 print(f"{selector}\t{description}")
     else:
         client = Tmux()
-        for _path, record in read_runs(config):
-            selector = record.get("run_name", "")
+        for path, record in read_runs(config):
+            selector = path.name
             session = record.get("tmux_session", "")
             if selector.startswith(prefix) and (kind != "run" or (session and client.has_session(session))):
                 print(f"{selector}\t{record.get('status', '-')}")
