@@ -8,6 +8,7 @@ Only the test's temporary directory is written; large Zarr payloads are not copi
 from __future__ import annotations
 
 from dataclasses import replace
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -73,11 +74,22 @@ def test_existing_fiberlet_bundle_has_bounded_publication_plan(tmp_path: Path) -
         upload_staging_s3="s3://test-only/not-uploaded",
     )
     record = json.loads((run / "metadata.json").read_text())
-    attrs = json.loads((run / record["artifacts"]["dataset"] / ".zattrs").read_text())
-    if attrs.get("format_version") != 3:
-        with pytest.raises(ValueError):
+    metadata = (run / record["artifacts"]["dataset"] / ".zattrs").read_bytes()
+    attrs = json.loads(metadata)
+    if attrs.get("format_version") == 2:
+        # A bad license or a mismatched run UUID must not pass as format rejection.
+        assert attrs["vc_format"] == "fiberlet_dataset"
+        # Format 2 construction datasets omit the state or mark it partial.
+        assert attrs.get("build_state", "partial") == "partial"
+        with pytest.raises(ValueError, match="not a complete self-contained Fiberlet dataset"):
             validate_inference(config, run.name)
+        # The format check runs before the publication metadata checksum.
+        provenance = json.loads((run / record["artifacts"]["provenance"]).read_text())
+        (entry,) = (item for item in provenance["artifacts"] if item.get("kind") == "fiberlet-zarr")
+        if "metadata_sha256" in entry:
+            assert entry["metadata_sha256"].lower() == hashlib.sha256(metadata).hexdigest()
         return
+    assert attrs.get("format_version") == 3
     plan = validate_inference(config, run.name)
     assert plan.files is None  # No materialized payload inventory.
     assert plan.model_id is None  # Derived artifact, not a new model.
