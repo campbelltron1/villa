@@ -87,11 +87,11 @@ def sample_catalog() -> dict:
     }
 
 
-def prediction_catalog() -> CatalogCache:
+def prediction_catalog(*, normal_model_id: str = "20260419180421") -> CatalogCache:
     document = sample_catalog()
     document["samples"]["PHerc0001"]["volumes"]["one"]["properties"]["shape"] = [100, 80, 59]
     document["models"] = {
-        "20260419180421": {
+        normal_model_id: {
             "properties": {
                 "architecture": "unet", "task": "lasagna",
                 "output_channels": ["cos", "grad_mag", "nx", "ny"],
@@ -107,7 +107,7 @@ def prediction_catalog() -> CatalogCache:
     volume = document["samples"]["PHerc0001"]["volumes"]["one"]
     volume["data"].extend([
         {
-            "type": "lasagna", "parameters": {"model_id": "20260419180421", "level": 2},
+            "type": "lasagna", "parameters": {"model_id": normal_model_id, "level": 2},
             "creation_info": {"lasagna_version": 2, "source_to_base": 1.0},
             "origins": [{
                 "path": "PHerc0001/representations/predictions/lasagna/normals/",
@@ -1102,8 +1102,12 @@ def test_fiberlet_launch_uses_shared_runner_and_portable_source_identity(tmp_pat
     assert resumed_tmux.created[0][2][1:3] == ["-m", "lasagna.manager.runner"]
 
 
+@pytest.mark.parametrize("model_id,cache_key", [
+    ("20260419180421", "27d9b3140a5e2d02"),
+    ("20260419180421-lasagna", "439115d5b9b9997a"),
+])
 def test_fiberlet_launch_auto_resolves_and_caches_published_normals(
-    tmp_path, monkeypatch,
+    tmp_path, monkeypatch, model_id, cache_key,
 ):
     python = tmp_path / "venv" / "bin" / "python"
     python.parent.mkdir(parents=True)
@@ -1141,17 +1145,18 @@ def test_fiberlet_launch_auto_resolves_and_caches_published_normals(
         manager_fiberlets, "_remote_bytes",
         lambda url: descriptor_bytes if url.endswith("/.zarray") else manifest_bytes,
     )
+    catalog = prediction_catalog(normal_model_id=model_id)
     fake = FakeTmux()
     run_dir = launch_fiberlet(
         config, "fiber-source", original_argv=["fiberlet", "run", "fiber-source"],
-        tmux=fake, catalog_cache=prediction_catalog(),
+        tmux=fake, catalog_cache=catalog,
     )
     record = json.loads((run_dir / "metadata.json").read_text())
     command = json.loads((run_dir / "command.json").read_text())
     normal = record["dependencies"]["normal_prediction"]
     assert normal["dependency_kind"] == "atlas"
     assert "run_uuid" not in normal
-    assert normal["model_id"] == "20260419180421"
+    assert normal["model_id"] == model_id
     assert normal["requested_group"] == 2
     assert normal["manifest_url"].endswith("/normals.lasagna.json")
     normal_path = Path(command["resolved_argv"][command["resolved_argv"].index("--normal-manifest") + 1])
@@ -1166,7 +1171,7 @@ def test_fiberlet_launch_auto_resolves_and_caches_published_normals(
         "base_shape_zyx": [100, 80, 59],
         "lasagna_version": 2,
         "manifest_file": "normals.lasagna.json",
-        "model_id": "20260419180421",
+        "model_id": model_id,
         "sample_id": "PHerc0001",
         "source_coordinate_level": 2,
         "source_to_base": 1.0,
@@ -1176,14 +1181,14 @@ def test_fiberlet_launch_auto_resolves_and_caches_published_normals(
     assert normal_path.parent.parts[-5:-1] == (
         "open_data", "lasagna", "PHerc0001", "20260101000001",
     )
-    assert normal_path.parent.name == "27d9b3140a5e2d02"
+    assert normal_path.parent.name == cache_key
     assert "--remote-cache-dir" not in command["resolved_argv"]
 
     marker["anonymous"] = False
     marker["source_coordinate_level"] = 99
     atomic_json(normal_path.parent / "lasagna-remote.json", marker)
     atlas_record = normal_predictions_for_volume(
-        index_lasagna_predictions(prediction_catalog()),
+        index_lasagna_predictions(catalog),
         sample_id="PHerc0001", volume_id="20260101000001",
     )[0]
     manager_fiberlets._published_dependency(config, atlas_record)
@@ -1196,10 +1201,61 @@ def test_fiberlet_launch_auto_resolves_and_caches_published_normals(
         manager_fiberlets._published_dependency(config, atlas_record)
     atomic_json(normal_path.parent / "lasagna-remote.json", upgraded)
 
+    # Resume must check the manifest the recorded command will actually read.
+    normal_path.write_bytes(b"{}")
+    with pytest.raises(ValueError, match="cached published normal manifest differs"):
+        manager_fiberlets._restore_published_dependency(config, normal, record["source"])
+    normal_path.write_bytes(manifest_bytes)
+
+    if model_id.endswith("-lasagna"):
+        # Older managers truncated the key, but kept the full Atlas selector.
+        truncated = {**normal, "model_id": "20260419180421"}
+        with pytest.raises(ValueError, match="recorded Atlas selector"):
+            manager_fiberlets._restore_published_dependency(config, truncated, record["source"])
+
     record.update(status="interrupted", ended_at="2026-08-23T01:00:00Z")
     record["lifecycle"]["fiberlet_preprocess"] = "interrupted"
     atomic_json(run_dir / "metadata.json", record)
     assert resume_fiberlet(config, record["run_name"], tmux=FakeTmux()) == run_dir
+
+
+@pytest.mark.parametrize("changed_id", ["202604191804211", "20260419180421-other"])
+def test_fiberlet_resume_rejects_model_id_with_same_prefix(tmp_path, changed_id):
+    python = tmp_path / "venv" / "bin" / "python"
+    python.parent.mkdir(parents=True)
+    python.touch()
+    binary = tmp_path / "vc_fiberlets"
+    binary.touch(mode=0o755)
+    config = replace(configured(tmp_path), fiberlet_binary=str(binary))
+    fiber = _completed_prediction_run(
+        config, name="fiber-source", kind="fiber3d-prediction", channels=["presence", "nx", "ny"],
+    )
+    _completed_prediction_run(
+        config, name="normal-source", kind="lasagna", channels=["grad_mag", "nx", "ny"],
+    )
+    path = fiber / "artifacts" / "inference.json"
+    provenance = json.loads(path.read_text())
+    provenance["model"]["atlas_model_id"] = "20260419180421-lasagna"
+    atomic_json(path, provenance)
+    run_dir = launch_fiberlet(
+        config, "fiber-source", "normal-source",
+        original_argv=["fiberlet", "run", "fiber-source", "normal-source"], tmux=FakeTmux(),
+    )
+    record = json.loads((run_dir / "metadata.json").read_text())
+    record["status"] = record["lifecycle"]["fiberlet_preprocess"] = "interrupted"
+    atomic_json(run_dir / "metadata.json", record)
+
+    provenance["model"]["atlas_model_id"] = changed_id
+    atomic_json(path, provenance)
+    tmux = FakeTmux()
+    with pytest.raises(ValueError, match="Fiber prediction dependency changed"):
+        resume_fiberlet(config, record["run_name"], tmux=tmux)
+    assert not tmux.created
+    assert json.loads((run_dir / "metadata.json").read_text()) == record
+
+    provenance["model"]["atlas_model_id"] = "20260419180421"
+    atomic_json(path, provenance)
+    assert resume_fiberlet(config, record["run_name"], tmux=tmux) == run_dir
 
 
 def test_fiberlet_inputs_accept_compact_runs(tmp_path):

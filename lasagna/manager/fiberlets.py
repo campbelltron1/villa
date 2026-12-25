@@ -7,6 +7,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import shlex
 import shutil
 import socket
@@ -698,12 +699,20 @@ def _restore_published_dependency(
     expected_sha256 = str(dependency.get("manifest_sha256") or "")
     if not manifest_url or not artifact_url or len(expected_sha256) != 64:
         raise ValueError("recorded Atlas normal dependency is incomplete")
+    model_id = dependency.get("model_id")
+    requested_group = dependency.get("requested_group")
+    selector = f"atlas:{model_id}@L{requested_group}"
+    # Older runs may have truncated the model ID used to locate the cache.
+    if dependency.get("run_name") and dependency["run_name"] != selector:
+        raise ValueError(
+            "normal dependency conflicts with the recorded Atlas selector. Start a new Fiberlet run."
+        )
     cache_values = {
         "sample_id": source.get("sample_id"),
         "volume_id": source.get("volume_id"),
         "artifact_url": artifact_url,
-        "model_id": dependency.get("model_id"),
-        "source_level": dependency.get("requested_group"),
+        "model_id": model_id,
+        "source_level": requested_group,
         "lasagna_version": dependency.get("lasagna_version"),
         "source_to_base": dependency.get("source_to_base"),
         "base_shape_zyx": dependency.get("base_shape_zyx"),
@@ -716,11 +725,9 @@ def _restore_published_dependency(
     _validate_prediction_manifest(
         manifest, expected_kind="lasagna", label="recorded published normal prediction",
     )
-    model_id = dependency.get("model_id")
-    requested_group = dependency.get("requested_group")
     return {
         "run_dir": None,
-        "run_name": str(dependency.get("run_name") or f"atlas:{model_id}@L{requested_group}"),
+        "run_name": selector,
         "dependency_kind": "atlas",
         "artifact_kind": "lasagna",
         "manifest_path": manifest_path,
@@ -844,8 +851,14 @@ def _resolve_binary(config: ManagerConfig) -> Path:
 def _dependency_identity(value: dict[str, Any]) -> dict[str, Any]:
     model = value["model"]
     model_id = model.get("atlas_model_id")
-    if isinstance(model_id, str) and len(model_id) >= 14 and model_id[:14].isdigit():
-        model_id = model_id[:14]
+    # Local checkpoints can carry the publication suffix. A published model
+    # ID is an exact catalogue key and part of the remote manifest cache path.
+    if (
+        value.get("dependency_kind") != "atlas"
+        and isinstance(model_id, str)
+        and re.fullmatch(r"[0-9]{14}-lasagna", model_id)
+    ):
+        model_id = model_id.removesuffix("-lasagna")
     identity = {
         "dependency_kind": value.get("dependency_kind", "manager-run"),
         "artifact_kind": value["artifact_kind"],

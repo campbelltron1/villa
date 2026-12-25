@@ -311,6 +311,12 @@ Portable dependency identity records the Atlas model/level and exact remote
 artifact and manifest URLs. Manifest SHA-256 is retained only to detect changed
 or corrupt content during resume; it is neither a source locator nor a cache key.
 
+For local inputs, a 14-digit model ID and that ID followed by `-lasagna`
+identify the same checkpoint on resume. All other IDs must match exactly.
+Published normals always use the full catalogue model ID to find the cached
+manifest. If an older run saved a truncated ID that disagrees with its Atlas
+selector, start a new Fiberlet run.
+
 The native command runs through the same tmux runner, log tee, signal handling,
 PID reconciliation, and durable status machinery as inference. Its layout is:
 
