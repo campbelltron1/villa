@@ -1,6 +1,7 @@
 """Smoke tests of Lasagna's Zarr command-line tools on small synthetic volumes."""
 from __future__ import annotations
 
+import json
 import sys
 from pathlib import Path
 
@@ -147,6 +148,28 @@ def test_convert_fit_builds_channel_pyramids(tmp_path):
     assert attrs["vc3d_convert"]["first_filled_level"] == 1
     assert attrs["lasagna_pyramid_downsample"] == "mean_pool2x"
     assert open_group(tmp_path / "out_nx.ome.zarr").attrs["lasagna_pyramid_downsample"] == "normal_second_moment_mean_pool2x"
+
+
+@pytest.mark.parametrize("fields", [{}, {"zarr": None}, {"zarr": ""}, {"zarr": False}, {"zarr": 1}, {"zarr": ["a"]}])
+def test_holescan_rejects_invalid_selected_zarr_path(tmp_path, fields):
+    manifest = tmp_path / "run.lasagna.json"
+    groups = {"cos": {"zarr": "cos.zarr"}, "features": {"channels": ["nx", "grad_mag"], **fields}}
+    manifest.write_text(json.dumps({"groups": groups}))
+
+    with pytest.raises(ValueError, match="features.*zarr"):
+        holescan.discover_targets(manifest, channels=["grad_mag"])
+    with pytest.raises(ValueError, match="features.*zarr"):
+        holescan.discover_targets(manifest)
+
+
+def test_holescan_validates_only_selected_paths(tmp_path):
+    manifest = tmp_path / "run.lasagna.json"
+    groups = {"unused": {"zarr": 1}, "grad_mag": {"zarr": "1"}}
+    manifest.write_text(json.dumps({"groups": groups}))
+
+    assert holescan.discover_targets(manifest, channels=["grad_mag"]) == [
+        holescan.ScanTarget("grad_mag", (tmp_path / "1").resolve())
+    ]
 
 
 def test_holescan_lists_only_stored_chunks_of_the_channel(tmp_path):

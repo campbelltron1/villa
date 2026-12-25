@@ -156,15 +156,15 @@ def _load_manifest_targets(
 		if not group_channels:
 			group_channels = [str(group_name)]
 		zarr_rel = group.get("zarr")
-		if not zarr_rel:
-			continue
 		for ch_idx, ch_name in enumerate(group_channels):
 			if channels is not None and ch_name not in channels and str(group_name) not in channels:
 				continue
+			if not isinstance(zarr_rel, str) or not zarr_rel:
+				raise ValueError(f"{manifest_path} group {group_name!r} zarr must be a non-empty string")
 			targets.append(
 				ScanTarget(
 					name=ch_name,
-					path=(manifest_path.parent / str(zarr_rel)).resolve(),
+					path=(manifest_path.parent / zarr_rel).resolve(),
 					channel_index=ch_idx if len(group_channels) > 1 else None,
 					scaledown=int(group["scaledown"]) if "scaledown" in group else None,
 				)
