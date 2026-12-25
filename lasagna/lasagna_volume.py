@@ -21,6 +21,10 @@ LASAGNA_VOLUME_VERSION = 2
 VALIDITY_BY_CHUNKS = "chunks"
 
 
+def _valid_channels(channels: object) -> bool:
+	return isinstance(channels, list) and bool(channels) and all(isinstance(c, str) and c for c in channels)
+
+
 @dataclass
 class ChannelGroup:
 	"""One channel array, or an older flat CZYX preprocessing/fit group."""
@@ -41,11 +45,16 @@ class ChannelGroup:
 		}
 
 	@staticmethod
-	def from_dict(d: dict) -> ChannelGroup:
+	def from_dict(d: dict, *, label: str = "channel group") -> ChannelGroup:
+		if not isinstance(d, dict):
+			raise ValueError(f"{label} must be an object")
+		channels = d.get("channels")
+		if not _valid_channels(channels):
+			raise ValueError(f"{label} channels must be a non-empty list of non-empty strings")
 		return ChannelGroup(
 			zarr_path=str(d["zarr"]),
 			scaledown=int(d["scaledown"]),
-			channels=[str(c) for c in d["channels"]],
+			channels=channels.copy(),
 		)
 
 
@@ -231,9 +240,13 @@ class LasagnaVolume:
 			bshape = tuple(int(v) for v in bshape)
 			if len(bshape) != 3:
 				raise ValueError(f"base_shape_zyx must have 3 elements, got {len(bshape)}")
-		groups: dict[str, ChannelGroup] = {}
-		for name, gd in d.get("groups", {}).items():
-			groups[str(name)] = ChannelGroup.from_dict(gd)
+		raw_groups = d.get("groups", {})
+		if not isinstance(raw_groups, dict):
+			raise ValueError(f"lasagna volume {p} groups must be an object")
+		groups = {
+			name: ChannelGroup.from_dict(gd, label=f"group {name!r}")
+			for name, gd in raw_groups.items()
+		}
 		return LasagnaVolume(
 			path=p.resolve(),
 			version=version,
@@ -269,7 +282,7 @@ class LasagnaVolume:
 			if type(n) is not int or not 0 <= n <= 30 or name != f"sd{n}" or group.get("zarr") != f"sd{n}/{n}":
 				raise ValueError("invalid v3 resolution group")
 			channels = group.get("channels")
-			if not isinstance(channels, list) or not channels or any(not isinstance(c, str) or not c for c in channels):
+			if not _valid_channels(channels):
 				raise ValueError("invalid v3 channels")
 			names.extend(channels)
 		validity = d.get("validity_channel")
