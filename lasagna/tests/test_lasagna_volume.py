@@ -61,3 +61,27 @@ def test_sidecar_preserves_exact_levels(tmp_path, scaledown, level):
     volume.save()
     stored = json.loads(path.read_text())["groups"]["surface"]["scaledown"]
     assert type(stored) is int and stored == level
+
+
+@pytest.mark.parametrize("location", [
+    {}, {"zarr": ""}, {"zarr": None}, {"zarr": 1}, {"zarr": False}, {"zarr": []}, {"zarr": {}},
+])
+def test_sidecar_rejects_invalid_zarr_paths(tmp_path, location):
+    path = tmp_path / "vol.lasagna.json"
+    group = {"scaledown": 0, "channels": ["nx"], **location}
+    path.write_text(json.dumps({"groups": {"surface": group}}))
+
+    with pytest.raises(ValueError, match="surface.*zarr"):
+        LasagnaVolume.load(path)
+
+
+@pytest.mark.parametrize("zarr", ["1", "surface data.zarr/0", "/data/surface.zarr/0"])
+def test_sidecar_preserves_zarr_paths(tmp_path, zarr):
+    path = tmp_path / "vol.lasagna.json"
+    group = {"zarr": zarr, "scaledown": 0, "channels": ["nx"]}
+    path.write_text(json.dumps({"groups": {"surface": group}}))
+
+    volume = LasagnaVolume.load(path)
+    assert volume.groups["surface"].zarr_path == zarr
+    volume.save()
+    assert json.loads(path.read_text())["groups"]["surface"] == group

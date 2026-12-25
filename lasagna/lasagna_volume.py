@@ -60,8 +60,11 @@ class ChannelGroup:
 			raise ValueError(error) from None
 		if isinstance(raw, bool) or (isinstance(raw, float) and raw != level) or not 0 <= level <= 30:
 			raise ValueError(error)
+		zarr_path = d.get("zarr")
+		if not isinstance(zarr_path, str) or not zarr_path:
+			raise ValueError(f"{label} zarr must be a non-empty string")
 		return ChannelGroup(
-			zarr_path=str(d["zarr"]),
+			zarr_path=zarr_path,
 			scaledown=level,
 			channels=channels.copy(),
 		)
