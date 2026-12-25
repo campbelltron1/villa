@@ -1220,6 +1220,26 @@ def test_fiberlet_inputs_accept_compact_runs(tmp_path):
         resolve_fiberlet_inputs(config, "fiber-source", "normal-source")
 
 
+@pytest.mark.parametrize("scales", [(4, 2), (2, 4)])
+def test_published_normal_checks_each_group_sharing_an_array(tmp_path, monkeypatch, scales):
+    manifest = {
+        "version": 2, "source_to_base": 1.0, "base_shape_zyx": [100, 80, 60],
+        "groups": {
+            name: {"channels": [name], "zarr": "shared.ome.zarr/4", "scaledown": scale}
+            for name, scale in zip(("nx", "ny"), scales, strict=True)
+        },
+    }
+    descriptor = json.dumps({"shape": [7, 5, 4], "chunks": [64, 64, 64], "dtype": "|u1"}).encode()
+    requests = []
+    monkeypatch.setattr(manager_fiberlets, "_remote_bytes", lambda url: requests.append(url) or descriptor)
+    with pytest.raises(ValueError, match="shape is incompatible"):
+        manager_fiberlets._validate_remote_group_descriptors(
+            manifest, directory=tmp_path, artifact_url="https://example.invalid/normals",
+        )
+    assert len(requests) == 1
+    assert not list(tmp_path.rglob(".zarray"))
+
+
 def test_published_normal_group_retry(tmp_path, monkeypatch):
     manifest = {
         "version": 2, "source_to_base": 1.0, "base_shape_zyx": [100, 80, 60],

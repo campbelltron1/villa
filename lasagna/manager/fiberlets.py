@@ -465,8 +465,7 @@ def _validate_remote_group_descriptors(
     source_to_base = float(manifest["source_to_base"])
     # Schema v3 packs a resolution's channels into one CZYX array.
     packed = manifest.get("version") == 3
-    seen: set[str] = set()
-    pending: list[tuple[Path, bytes]] = []
+    pending: dict[Path, bytes] = {}
     for name, group in manifest.get("groups", {}).items():
         if not isinstance(group, dict):
             raise ValueError(f"published normal group {name!r} must be an object")
@@ -483,12 +482,12 @@ def _validate_remote_group_descriptors(
         if relative_path.is_absolute() or ".." in relative_path.parts:
             raise ValueError(f"published normal group {name!r} has an unsafe Zarr location")
         key = relative_path.as_posix().strip("/")
-        if key in seen:
-            continue
-        seen.add(key)
         descriptor_path = directory / key / ".zarray"
         descriptor_url = artifact_url.rstrip("/") + "/" + key + "/.zarray"
-        if descriptor_path.is_file():
+        # Groups may share a download, but each has its own scale and shape checks.
+        if descriptor_path in pending:
+            raw = pending[descriptor_path]
+        elif descriptor_path.is_file():
             raw = descriptor_path.read_bytes()
         else:
             try:
@@ -497,7 +496,7 @@ def _validate_remote_group_descriptors(
                 raise RuntimeError(
                     f"cannot resolve published normal Zarr descriptor {descriptor_url}: {error}"
                 ) from error
-            pending.append((descriptor_path, raw))
+            pending[descriptor_path] = raw
         try:
             descriptor = json.loads(raw)
         except (UnicodeDecodeError, json.JSONDecodeError) as error:
@@ -537,7 +536,7 @@ def _validate_remote_group_descriptors(
                 )
 
     # If any group fails validation, a retry must fetch the full set of missing descriptors.
-    for descriptor_path, raw in pending:
+    for descriptor_path, raw in pending.items():
         _atomic_bytes(descriptor_path, raw)
 
 
