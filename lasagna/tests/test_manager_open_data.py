@@ -117,6 +117,11 @@ def test_model_creation_offset_is_normalized_to_utc(
     monkeypatch.setattr("lasagna.manager.open_data.index_snapshots", lambda _config, **_kwargs: [record])
     config = ManagerConfig(snapshot_dirs=(str(tmp_path),), cache_dir=str(tmp_path / "cache"))
     assert resolve_model_id(config, {"model": {"sha256": digest}}) == "20260801084232-lasagna"
+    with pytest.raises(ValueError, match="Atlas model ID"):
+        resolve_model_id(config, {"model": {"sha256": digest, "atlas_model_id": "20260801104232"}})
+    assert resolve_model_id(config, {"model": {
+        "sha256": digest, "atlas_model_id": "20260801084232-lasagna",
+    }}) == "20260801084232-lasagna"
     naive = SnapshotRecord(**{**record.__dict__, "model_creation_utc": "2026-08-01T08:42:32"})
     monkeypatch.setattr("lasagna.manager.open_data.index_snapshots", lambda _config, **_kwargs: [naive])
     with pytest.raises(ValueError, match="UTC offset"):
@@ -341,6 +346,20 @@ def test_validate_requires_completed_cc_bundle_and_model(tmp_path: Path) -> None
     bad_config, _ = _completed_run(tmp_path / "bad", license_name="private")
     with pytest.raises(ValueError, match="CC BY-NC"):
         validate_inference(bad_config, "fiber-run")
+
+
+@pytest.mark.parametrize("atlas_id", ["20260806120001", "202608061200001"])
+def test_validate_rejects_atlas_id_conflicting_with_run_timestamp(
+    tmp_path: Path, atlas_id: str,
+) -> None:
+    config, run = _completed_run(tmp_path)
+    path = run / "artifacts" / "inference.json"
+    provenance = json.loads(path.read_text())
+    provenance["model"]["atlas_model_id"] = atlas_id
+    atomic_json(path, provenance)
+
+    with pytest.raises(ValueError, match="Atlas model ID"):
+        validate_inference(config, run.name)
 
 
 def test_validate_accepts_lasagna_through_same_upload_path(tmp_path: Path) -> None:

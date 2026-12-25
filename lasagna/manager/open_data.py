@@ -164,16 +164,13 @@ def _matching_snapshot(config: ManagerConfig, model: dict[str, Any]) -> Snapshot
     expected_architecture = "fiber3d/unet" if chosen.backend == "fiber3d" else "unet"
     if model.get("architecture") is not None and str(model["architecture"]) != expected_architecture:
         raise ValueError("inference model.architecture does not match the hashed snapshot backend")
-    if chosen.atlas_model_id and model.get("atlas_model_id"):
-        if str(chosen.atlas_model_id)[:14] != str(model["atlas_model_id"])[:14]:
-            raise ValueError("inference Atlas model ID conflicts with trusted snapshot metadata")
     if chosen.model_creation_utc and model.get("model_creation_utc"):
         if str(chosen.model_creation_utc) != str(model["model_creation_utc"]):
             raise ValueError("inference model creation time conflicts with trusted snapshot metadata")
     return chosen
 
 
-def _canonical_model_id(record: SnapshotRecord, model: dict[str, Any]) -> str:
+def _canonical_model_id(record: SnapshotRecord) -> str:
     carried = record.atlas_model_id
     if carried:
         value = str(carried)
@@ -203,7 +200,12 @@ def _canonical_model_id(record: SnapshotRecord, model: dict[str, Any]) -> str:
 def resolve_model_id(config: ManagerConfig, provenance: dict[str, Any]) -> str:
     model = provenance.get("model") if isinstance(provenance.get("model"), dict) else {}
     record = _matching_snapshot(config, model)
-    return _canonical_model_id(record, model)
+    model_id = _canonical_model_id(record)
+    # Provenance can carry the numeric Atlas key or the full publication ID.
+    carried = model.get("atlas_model_id")
+    if carried is not None and str(carried) not in (model_id, model_id.partition("-")[0]):
+        raise ValueError("inference Atlas model ID conflicts with trusted snapshot metadata")
+    return model_id
 
 
 def validate_inference(

@@ -480,10 +480,13 @@ las_manager open-data upload <run>
 ```
 
 For inference, the manager resolves model identity from the checkpoint SHA-256 and
-configured `snapshot_dirs`, freshly rehashing candidates before use. A carried
-numeric Atlas ID is honored; otherwise the actual run's single UTC timestamp
-defines the ID. Byte-identical checkpoint aliases are normalized, while hash,
-run, checkpoint, timestamp, and Atlas collisions fail before staging. Missing
+configured `snapshot_dirs`, freshly rehashing candidates before use. The manager
+uses the Atlas ID registered for those bytes or embedded in the checkpoint.
+If neither is available, it uses the model creation time in UTC or, as a last
+resort, the run's single UTC timestamp. An `atlas_model_id` in inference
+provenance must match the numeric Atlas key or the full publication ID
+(for example, `20260806120000` or `20260806120000-lasagna`). Conflicts fail
+before staging. Byte-identical checkpoint aliases are normalized, and missing
 models are registered automatically.
 
 The registered model follows the existing minimal Lasagna convention: numeric
