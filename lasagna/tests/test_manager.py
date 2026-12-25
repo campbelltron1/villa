@@ -780,6 +780,35 @@ def test_lasagna_snapshot_discovery_is_namespaced_and_extracts_metadata(tmp_path
     assert record.atlas_model_id == "20260806123000"
 
 
+@pytest.mark.parametrize("embedded, matches", [
+    ("20260419180421", True),
+    ("20260419180421-lasagna", True),
+    ("202604191804211", False),
+    ("20260419180421-other", False),
+])
+def test_snapshot_registration_checks_the_full_embedded_atlas_id(tmp_path, embedded, matches):
+    torch = pytest.importorskip("torch")
+    runs = tmp_path / "runs"
+    checkpoint = runs / "run" / "snapshots" / "best.pt"
+    checkpoint.parent.mkdir(parents=True)
+    torch.save({"state_dict": {"weight": torch.ones(1)}, "atlas_model_id": embedded}, checkpoint)
+    atlas = tmp_path / "atlas"
+    config = replace(configured(tmp_path, snapshot_dirs=(runs,)), atlas_dir=str(atlas))
+    [record] = index_snapshots(config)
+    assert record.atlas_model_id == embedded
+
+    # Adding a registration reuses the cached checkpoint metadata.
+    atomic_json(atlas / "data" / "models" / "lasagna" / "model.json", {
+        "id": "20260419180421",
+        "properties": {"snapshot_sha256": record.sha256},
+    })
+    if matches:
+        assert index_snapshots(config, cached_only=True)[0].atlas_model_id == "20260419180421"
+    else:
+        with pytest.raises(ValueError, match="embeds Atlas model"):
+            index_snapshots(config, cached_only=True)
+
+
 def test_snapshot_identity_is_enriched_from_exact_atlas_checkpoint_hash(tmp_path):
     torch = pytest.importorskip("torch")
     run_name = "20260419_180421_conthr_1e-5_warp_2um_noss_dist"

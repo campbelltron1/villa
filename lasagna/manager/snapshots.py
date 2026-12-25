@@ -285,8 +285,11 @@ def _with_atlas_identity(
     identity = identities.get(record.sha256.lower())
     if identity is None:
         return record
-    atlas_model_id = identity.get("atlas_model_id")
-    if record.atlas_model_id and record.atlas_model_id[:14] != str(atlas_model_id)[:14]:
+    atlas_model_id = str(identity["atlas_model_id"])
+    if (
+        record.atlas_model_id
+        and record.atlas_model_id.removesuffix("-lasagna") != atlas_model_id.removesuffix("-lasagna")
+    ):
         raise ValueError(
             f"checkpoint {record.path} embeds Atlas model {record.atlas_model_id!r}, "
             f"but its SHA-256 is registered as {atlas_model_id!r}"
@@ -299,7 +302,7 @@ def _with_atlas_identity(
         )
     return replace(
         record,
-        atlas_model_id=str(atlas_model_id),
+        atlas_model_id=atlas_model_id,
         model_creation_utc=record.model_creation_utc or identity.get("model_creation_utc"),
         model_identifier=record.model_identifier or model_identifier,
     )

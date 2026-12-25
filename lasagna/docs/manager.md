@@ -137,7 +137,9 @@ filenames and have distinct `fiber3d/...` and `lasagna/...` selectors. Use
 Inference requires a non-empty trusted `model_identifier` and fails before
 creating a run otherwise. Identity may come from the manager import sidecar,
 matching embedded checkpoint metadata, or an exact-SHA Atlas registration;
-conflicting sources are rejected.
+conflicting sources are rejected. When a checkpoint and its Atlas registration
+both specify a model ID, the IDs must match in full apart from the optional
+`-lasagna` suffix.
 Publication also checks any carried `model_identifier` against that trusted
 snapshot identity. For historical runs whose identifier was added only to
 provenance, import the exact checkpoint with `snapshot import` first; editing
