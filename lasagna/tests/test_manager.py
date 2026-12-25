@@ -1259,6 +1259,50 @@ def test_published_compact_normal_caches_beside_its_marker(tmp_path, monkeypatch
     assert len(requests) == len(served)
 
 
+@pytest.mark.parametrize("groups", [
+    None, [], {"extra": None}, {"extra": {}}, {"extra": {"channels": None}},
+    {"extra": {"channels": 1}}, {"extra": {"channels": {"nx": 1}}},
+    {"extra": {"channels": "nx"}}, {"extra": {"channels": []}},
+    {"extra": {"channels": ["width", False]}}, {"extra": {"channels": [""]}},
+])
+def test_fiberlet_rejects_malformed_v2_groups(tmp_path, groups):
+    config = configured(tmp_path)
+    run = _completed_prediction_run(
+        config, name="normal-source", kind="lasagna", channels=["grad_mag", "nx", "ny"],
+    )
+    path = run / "artifacts" / "normal-source.lasagna.json"
+    manifest = json.loads(path.read_text())
+    if isinstance(groups, dict):
+        manifest["groups"].update(groups)
+    else:
+        manifest["groups"] = groups
+    path.write_text(json.dumps(manifest))
+    with pytest.raises(ValueError, match="normal-source.*group"):
+        manager_fiberlets._completed_dependency(config, "normal-source", expected_kind="lasagna")
+
+
+def test_fiberlet_v2_multichannel_group_is_local_only(tmp_path, monkeypatch):
+    config = configured(tmp_path)
+    run = _completed_prediction_run(
+        config, name="normal-source", kind="lasagna", channels=["grad_mag"],
+    )
+    path = run / "artifacts" / "normal-source.lasagna.json"
+    manifest = json.loads(path.read_text())
+    manifest["groups"]["normals"] = {"zarr": "normals.zarr", "scaledown": 2, "channels": ["nx", "ny"]}
+    path.write_text(json.dumps(manifest))
+    local = manager_fiberlets._completed_dependency(config, "normal-source", expected_kind="lasagna")
+    assert local["manifest"] == manifest
+
+    record = next(item for item in index_lasagna_predictions(prediction_catalog()) if item.role == "normal")
+    url = record.artifact_url + "/normals.lasagna.json"
+    monkeypatch.setattr(manager_fiberlets, "_discover_published_manifest", lambda record: url)
+    served = {url: path.read_bytes()}
+    monkeypatch.setattr(manager_fiberlets, "_remote_bytes", served.__getitem__)
+    with pytest.raises(ValueError, match="normals.*exactly one channel"):
+        manager_fiberlets._published_dependency(config, record)
+    assert not list(tmp_path.rglob("lasagna-remote.json"))
+
+
 def test_fiberlet_auto_normal_reports_missing_publication(tmp_path):
     config = configured(tmp_path)
     _completed_prediction_run(

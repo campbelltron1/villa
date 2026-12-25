@@ -175,20 +175,28 @@ def _lasagna_manifest(document: dict[str, Any], *, label: str) -> dict[str, Any]
     return manifest
 
 
-def _manifest_channels(manifest: dict[str, Any]) -> set[str]:
-    return {
-        str(channel)
-        for group in manifest.get("groups", {}).values()
-        if isinstance(group, dict)
-        for channel in group.get("channels", ())
-        if isinstance(channel, str)
-    }
+def _manifest_channels(manifest: dict[str, Any], *, label: str) -> set[str]:
+    groups = manifest.get("groups")
+    if not isinstance(groups, dict):
+        raise ValueError(f"{label} must have a groups object")
+    channels: set[str] = set()
+    for name, group in groups.items():
+        if not isinstance(group, dict):
+            raise ValueError(f"{label} group {name!r} must be an object")
+        names = group.get("channels")
+        if (
+            not isinstance(names, list) or not names
+            or any(not isinstance(channel, str) or not channel for channel in names)
+        ):
+            raise ValueError(f"{label} group {name!r} must list non-empty channel names")
+        channels.update(names)
+    return channels
 
 
 def _validate_prediction_manifest(
     manifest: dict[str, Any], *, expected_kind: str, label: str,
 ) -> None:
-    channels = _manifest_channels(manifest)
+    channels = _manifest_channels(manifest, label=label)
     required = (
         {"presence", "nx", "ny"}
         if expected_kind == "fiber3d-prediction"
@@ -420,6 +428,11 @@ def _validate_published_manifest(
     _validate_prediction_manifest(manifest, expected_kind="lasagna", label=label)
     if manifest.get("version") not in (2, 3):
         raise ValueError(f"{label} must use Lasagna manifest version 2 or 3")
+    # Older local groups may be CZYX, but each published v2 array is ZYX.
+    if manifest["version"] == 2:
+        for name, group in manifest["groups"].items():
+            if len(group["channels"]) != 1:
+                raise ValueError(f"{label} group {name!r} must describe exactly one channel")
     outer_version = cache_values.get("lasagna_version")
     if outer_version is not None and manifest.get("version") != outer_version:
         raise ValueError(f"{label} disagrees with catalogue creation_info.lasagna_version")
@@ -467,14 +480,6 @@ def _validate_remote_group_descriptors(
     packed = manifest.get("version") == 3
     seen: set[str] = set()
     for name, group in manifest.get("groups", {}).items():
-        if not isinstance(group, dict):
-            raise ValueError(f"published normal group {name!r} must be an object")
-        channels = group.get("channels")
-        if not (
-            isinstance(channels, list) and (packed or len(channels) == 1)
-            and channels and all(isinstance(channel, str) for channel in channels)
-        ):
-            raise ValueError(f"published normal group {name!r} must describe exactly one channel")
         relative = group.get("zarr")
         if not isinstance(relative, str) or not relative:
             raise ValueError(f"published normal group {name!r} has no Zarr location")
@@ -516,7 +521,7 @@ def _validate_remote_group_descriptors(
                 f"published normal Zarr descriptor is not a valid {4 if packed else 3}D array: {descriptor_url}"
             )
         if packed:
-            if shape[0] != len(channels) or chunks[0] != shape[0]:
+            if shape[0] != len(group["channels"]) or chunks[0] != shape[0]:
                 raise ValueError(
                     f"published normal Zarr does not store its channels in whole chunks: {descriptor_url}"
                 )
