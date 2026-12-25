@@ -159,9 +159,11 @@ def _load_json(path: Path, label: str) -> dict[str, Any]:
     return value
 
 
-def _lasagna_manifest(document: dict[str, Any], *, label: str) -> dict[str, Any]:
+def _lasagna_manifest(document: dict[str, Any], *, compact: bool, label: str) -> dict[str, Any]:
     """The manifest of a sidecar, or the validated one a compact store's .zattrs embeds."""
     if "lasagna" not in document:
+        if compact:
+            raise ValueError(f"{label}: .zattrs must contain a 'lasagna' attribute")
         return document
     from lasagna.lasagna_volume import LasagnaVolume
 
@@ -250,6 +252,7 @@ def _completed_dependency(
     manifest_path = bundle / relative
     manifest = _lasagna_manifest(
         _load_json(manifest_path, "Lasagna manifest"),
+        compact=manifest_path.name == ".zattrs",
         label=f"input run {record.get('run_name', selector)!r}",
     )
     _validate_prediction_manifest(
@@ -443,7 +446,10 @@ def _decode_published_manifest(raw: bytes, *, url: str) -> dict[str, Any]:
         raise ValueError(f"published normal manifest is invalid JSON: {url}: {error}") from error
     if not isinstance(manifest, dict):
         raise ValueError(f"published normal manifest must contain an object: {url}")
-    return _lasagna_manifest(manifest, label=f"published normal manifest {url}")
+    return _lasagna_manifest(
+        manifest, compact=Path(urlparse(url).path).name == ".zattrs",
+        label=f"published normal manifest {url}",
+    )
 
 
 def _safe_manifest_file(value: Any) -> bool:

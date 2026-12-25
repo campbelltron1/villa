@@ -1214,6 +1214,10 @@ def test_fiberlet_inputs_accept_compact_runs(tmp_path):
     assert fiber["manifest_path"].parts[-2:] == ("fiber-source.zarr", ".zattrs")
 
     attrs = json.loads(normal["manifest_path"].read_text())
+    normal["manifest_path"].write_text(json.dumps(attrs["lasagna"]))
+    with pytest.raises(ValueError, match="must contain a 'lasagna' attribute"):
+        resolve_fiberlet_inputs(config, "fiber-source", "normal-source")
+
     attrs["lasagna"]["groups"]["sd2"]["zarr"] = "elsewhere"
     normal["manifest_path"].write_text(json.dumps(attrs))
     with pytest.raises(ValueError, match="invalid v3 resolution group"):
@@ -1268,6 +1272,36 @@ def test_fiberlet_auto_normal_reports_missing_publication(tmp_path):
     empty = CatalogCache(sample_catalog(), {"sha256": "d" * 64})
     with pytest.raises(ValueError, match="no published regular Lasagna normal.*grad_mag/nx/ny"):
         resolve_fiberlet_inputs(config, "fiber-source", catalog_cache=empty)
+
+
+@pytest.mark.parametrize("cached", [False, True])
+def test_published_compact_normal_requires_embedded_manifest(tmp_path, monkeypatch, cached):
+    config = configured(tmp_path)
+    normal = next(item for item in index_lasagna_predictions(prediction_catalog()) if item.role == "normal")
+    record = replace(normal, lasagna_version=3)
+    url = record.artifact_url + "/run.zarr/.zattrs"
+    manifest = _compact_manifest(["grad_mag", "nx", "ny"])
+    served = {
+        url: json.dumps({"lasagna": manifest}).encode(),
+        record.artifact_url + "/run.zarr/sd2/2/.zarray": json.dumps({
+            "shape": [3, 25, 20, 15], "chunks": [3, 64, 64, 64], "dtype": "|u1",
+        }).encode(),
+    }
+    requests = []
+    monkeypatch.setattr(manager_fiberlets, "_discover_published_manifest", lambda record: url)
+    monkeypatch.setattr(manager_fiberlets, "_remote_bytes", lambda key: requests.append(key) or served[key])
+    if cached:
+        path = manager_fiberlets._published_dependency(config, record)["manifest_path"]
+        path.write_text(json.dumps(manifest))
+        requests.clear()
+    else:
+        served[url] = json.dumps(manifest).encode()
+
+    with pytest.raises(ValueError, match="must contain a 'lasagna' attribute"):
+        manager_fiberlets._published_dependency(config, record)
+    assert requests == ([] if cached else [url])
+    if not cached:
+        assert not list(tmp_path.rglob("lasagna-remote.json"))
 
 
 def test_fiberlet_completion_includes_cached_published_normal(tmp_path, monkeypatch):
