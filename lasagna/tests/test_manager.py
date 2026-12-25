@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import shutil
 from types import SimpleNamespace
 import subprocess
 import sys
@@ -360,14 +361,45 @@ def test_completion_script_is_generated_without_config(monkeypatch):
     assert main(["completion", "bash"]) == 0
 
 
-def test_completion_scripts_cover_registry_and_dynamic_selectors():
-    for shell in ("bash", "zsh"):
-        script = _completion_script(shell)
-        assert "_complete-argv" in script
-        if shell == "bash":
-            assert '"${COMP_WORDS[@]:1}"' in script
-        else:
-            assert '"${words[@]:2}"' in script
+@pytest.mark.parametrize("shell", ["bash", "zsh"])
+def test_completion_passes_arguments_through_current_word(shell):
+    if shell == "zsh" and shutil.which(shell) is None:
+        pytest.skip("zsh is not installed")
+    script = r"""
+compdef() { :; }
+compadd() { shift; printf '%s\n' "$@"; }
+las_manager() {
+  [[ $# == 4 && $1 == _complete-argv && $2 == fiberlet && $3 == run && $4 == "$prefix" ]] || return 1
+  printf 'fiber prediction\trun\n'
+}
+""" + _completion_script(shell)
+    if shell == "bash":
+        script += r"""
+for prefix in fi "" "fiber p"; do
+  raw="${prefix// /\\ }"
+  COMP_LINE="las_manager fiberlet run $raw"
+  COMP_POINT=${#COMP_LINE}
+  COMP_LINE+=" paris4"
+  COMP_WORDS=(las_manager fiberlet run "$raw" paris4)
+  COMP_CWORD=3
+  # Bash 3.2 can omit the empty word before paris4.
+  [[ -n $raw ]] || COMP_WORDS=(las_manager fiberlet run paris4)
+  _las_manager_complete las_manager "$raw" run
+  printf '%s\n' "${COMPREPLY[@]}"
+done
+"""
+        expected = r"fiber\ prediction"
+    else:
+        script += r"""
+for prefix in fi "" "fiber p"; do
+  words=(las_manager fiberlet run "${prefix// /\\ }" paris4)
+  CURRENT=4
+  _las_manager
+done
+"""
+        expected = "fiber prediction"
+    result = subprocess.run([shell, "-f", "-c", script], check=True, text=True, capture_output=True)
+    assert result.stdout.splitlines() == [expected] * 3
 
 
 def test_bash_completion_keeps_spaced_selectors_as_one_argument():

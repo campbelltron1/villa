@@ -218,20 +218,24 @@ def _completion_script(
         function_name = function_name or "_las_manager_complete"
         script = r'''@FUNCTION@() {
   local raw word lines value description
+  COMPREPLY=()
+  (( COMP_CWORD > 0 )) || return 0
   local -a words=()
-  for raw in "${COMP_WORDS[@]:1}"; do
+  for raw in "${COMP_WORDS[@]:1:COMP_CWORD}"; do
     # Readline keeps backslashes in COMP_WORDS. Undo them without evaluating shell input.
     IFS= read word <<< "$raw" || word="$raw"
     words+=("$word")
   done
-  local cur="${words[COMP_CWORD-1]}"
-  # Bash 3.2 may keep --option= or atlas: in COMP_WORDS but replace only $2.
   local kept=""
-  if (( $# >= 2 )) && [[ "${COMP_WORDS[COMP_CWORD]}" == *"$2" ]]; then
+  if (( $# >= 2 )) && [[ -z "$2" && "${COMP_LINE:0:COMP_POINT}" == *[[:space:]] ]]; then
+    # Between spaces Bash 3.2 can put the following argument at COMP_CWORD.
+    words[COMP_CWORD-1]=""
+  elif (( $# >= 2 )) && [[ "${COMP_WORDS[COMP_CWORD]}" == *"$2" ]]; then
+    # Bash 3.2 may keep --option= or atlas: in COMP_WORDS but replace only $2.
     kept="${COMP_WORDS[COMP_CWORD]%"$2"}"
   fi
   lines="$( @COMMAND@ _complete-argv "${words[@]}" 2>/dev/null)"
-  COMPREPLY=()
+  local cur="${words[COMP_CWORD-1]}"
   while IFS=$'\t' read -r value description; do
     [[ -n "$value" && "$value" == "$cur"* ]] || continue
     printf -v value '%q' "$value"
@@ -244,7 +248,7 @@ def _completion_script(
 _las_manager_dynamic() {
   local line
   local -a lines values
-  lines=("${(@f)$(@COMMAND@ _complete-argv "${words[@]:2}" 2>/dev/null)}")
+  lines=("${(@f)$(@COMMAND@ _complete-argv "${(@Q)words[2,CURRENT]}" 2>/dev/null)}")
   for line in $lines; do
     values+=("${line%%$'\t'*}")
   done

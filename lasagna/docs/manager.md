@@ -378,8 +378,11 @@ eval "$(las_manager completion bash)"
 ```
 
 Both Bash and Zsh dynamically complete cached snapshots, cached catalog
-volumes, durable inferences, and live tmux runs. Completion uses read-only
-cache endpoints. It does not refresh the catalog, open an uncached checkpoint,
+volumes, durable inferences, and live tmux runs. You can press Tab to complete
+an earlier selector without removing later arguments. For example, in
+`las_manager fiberlet run fi paris4`, pressing Tab just after `fi` suggests
+fiber runs and leaves `paris4` in place. Completion uses read-only cache
+endpoints. It does not refresh the catalog, open an uncached checkpoint,
 download data, reconcile records, or otherwise modify run state.
 
 Completion also understands unique command abbreviations, command-specific
