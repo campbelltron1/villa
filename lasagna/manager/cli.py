@@ -225,12 +225,17 @@ def _completion_script(
     words+=("$word")
   done
   local cur="${words[COMP_CWORD-1]}"
+  # Bash 3.2 may keep --option= or atlas: in COMP_WORDS but replace only $2.
+  local kept=""
+  if (( $# >= 2 )) && [[ "${COMP_WORDS[COMP_CWORD]}" == *"$2" ]]; then
+    kept="${COMP_WORDS[COMP_CWORD]%"$2"}"
+  fi
   lines="$( @COMMAND@ _complete-argv "${words[@]}" 2>/dev/null)"
   COMPREPLY=()
   while IFS=$'\t' read -r value description; do
     [[ -n "$value" && "$value" == "$cur"* ]] || continue
     printf -v value '%q' "$value"
-    COMPREPLY+=("$value")
+    COMPREPLY+=("${value#"$kept"}")
   done <<< "$lines"
 }
 @REGISTER@'''

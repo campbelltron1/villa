@@ -387,6 +387,20 @@ done
     assert result.stdout.splitlines() == [r"archive\ Paris\ 4"] * 2
 
 
+def test_bash_completion_replaces_only_the_readline_suffix():
+    script = _completion_script("bash") + r"""
+las_manager() { printf '%s\tbackend\n' '--backend=fiber3d'; }
+COMP_WORDS=(las_manager snapshot ls --backend=fi)
+COMP_CWORD=3
+for text in fi --backend=fi; do
+  _las_manager_complete las_manager "$text" ls
+  printf '%s\n' "${COMPREPLY[@]}"
+done
+"""
+    result = subprocess.run(["bash", "-c", script], check=True, text=True, capture_output=True)
+    assert result.stdout.splitlines() == ["fiber3d", "--backend=fiber3d"]
+
+
 def _fake_las_manager(path: Path, value: str) -> Path:
     path.parent.mkdir(parents=True)
     identity = provider_id(path)
