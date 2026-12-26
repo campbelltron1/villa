@@ -62,8 +62,53 @@ def test_invalid_direction_stack(tmp_path, damage):
         labels.check_labels(tmp_path / "absent", out)
 
 
+@pytest.mark.parametrize("stop_after", [1, 2, 3, 4, 5])
+def test_interrupted_overwrite_requires_new_export(tmp_path, monkeypatch, stop_after):
+    src, out = tmp_path / "fitted.zarr", tmp_path / "labels"
+    field = np.ones((2, 5, 7), dtype=np.float32)
+    fitted = create_group(src)
+    for name, data in (("normal", np.stack((field, field, field))), ("winding", field),
+                       ("validity", field), ("density", field)):
+        fitted.create_array(name, shape=data.shape, chunks=data.shape, dtype=np.float32)[...] = data
+
+    _write_labels(out, field.shape)
+    labels.check_labels(src, out)
+    write = images.write_tiff
+    written = []
+
+    def interrupt(path, *args, **kwargs):
+        write(path, *args, **kwargs)
+        written.append(Path(path).name)
+        if len(written) == stop_after:
+            raise InterruptedError
+
+    with monkeypatch.context() as patch:
+        patch.setattr(images, "write_tiff", interrupt)
+        with pytest.raises(InterruptedError):
+            labels.convert(str(src), str(out))
+    assert "validity.tif" not in written
+    for fit in (src, tmp_path / "archived"):
+        with pytest.raises(ValueError, match="incomplete"):
+            labels.check_labels(fit, out)
+
+    labels.convert(str(src), str(out))
+    labels.check_labels(src, out)
+    assert len(list(out.iterdir())) == 6
+    np.testing.assert_array_equal(images.read(out / "validity.tif", page=0), field[0])
+
+
+def test_failed_input_read_preserves_complete_labels(tmp_path):
+    src, out = tmp_path / "missing.zarr", tmp_path / "labels"
+    _write_labels(out, (2, 5, 7))
+    before = {p: p.read_bytes() for p in out.iterdir()}
+    with pytest.raises(FileNotFoundError):
+        labels.convert(str(src), str(out))
+    assert {p: p.read_bytes() for p in out.iterdir()} == before
+    labels.check_labels(src, out)
+
+
 @pytest.mark.skipif(not shutil.which("bash") or not shutil.which("xargs"), reason="requires bash and xargs")
-@pytest.mark.parametrize("damage", [None, "missing", "empty", "channels"])
+@pytest.mark.parametrize("damage", [None, "missing", "empty", "channels", "interrupted"])
 def test_batch_checks_labels_without_overwriting(tmp_path, damage):
     src = Path(labels.__file__).resolve().parent
     out = tmp_path / "batch output" / "sample" / "unet_labels"
@@ -77,7 +122,10 @@ def test_batch_checks_labels_without_overwriting(tmp_path, damage):
         # Same array shape as ZYX, but the old writer interpreted X as RGB.
         bad = out / "validity.tif"
         images.write_tiff(bad, np.zeros((2, 5, 3), "f4"))
-    before = {p: p.read_bytes() for p in out.iterdir()}
+    elif damage == "interrupted":
+        bad = out / labels._INCOMPLETE
+        bad.mkdir()
+    before = {p: p.read_bytes() if p.is_file() else None for p in out.iterdir()}
     python = tmp_path / "python"
     python.write_text(f'#!/bin/sh\nexec {shlex.quote(sys.executable)} "$@"\n')
     python.chmod(0o755)
@@ -93,4 +141,4 @@ def test_batch_checks_labels_without_overwriting(tmp_path, damage):
         assert result.returncode != 0
         assert bad.name in result.stderr
         assert "already complete" not in result.stdout
-    assert {p: p.read_bytes() for p in out.iterdir()} == before
+    assert {p: p.read_bytes() if p.is_file() else None for p in out.iterdir()} == before

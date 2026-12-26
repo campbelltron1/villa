@@ -23,6 +23,8 @@ import numpy as np
 from vc_reader import images
 from vc_reader.reader import open_group
 
+_INCOMPLETE = ".unet_labels.incomplete"
+
 
 def _encode_dir(gx: np.ndarray, gy: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     """Double-angle direction encoding from 2D gradient vector.
@@ -67,6 +69,13 @@ def convert(input_path: str, output_dir: str) -> None:
         images.write_tiff(str(out / name), data, compression="lzw", pages=True)
         print(f"[fitted_to_unet_labels] wrote {name} {data.shape}", flush=True)
 
+    # Each TIFF is atomic, but an overwrite can leave the previous validity.tif
+    # beside new labels of the same shape. Keep this flag across failed retries.
+    pending = out / _INCOMPLETE
+    pending.mkdir(exist_ok=True)
+    if pending.is_symlink() or any(pending.iterdir()):
+        raise ValueError(f"{pending}: expected an empty marker directory")
+
     write("cos.tif", cos_label)
     write("grad_mag.tif", grad_mag_label)
     write("dir_z.tif", np.stack(_encode_dir(nx, ny), axis=-1))
@@ -74,6 +83,7 @@ def convert(input_path: str, output_dir: str) -> None:
     write("dir_x.tif", np.stack(_encode_dir(ny, nz), axis=-1))
     # run_batch.sh uses this file as the completion marker.
     write("validity.tif", validity.astype(np.float32))
+    pending.rmdir()
 
     print(f"[fitted_to_unet_labels] done: {out}", flush=True)
 
@@ -120,6 +130,9 @@ def _label_layout(path: Path) -> tuple[str, tuple[int, int, int]]:
 
 def check_labels(input_path: Path, output_dir: Path) -> None:
     """Check all six labels before skipping a sample, even if the fit was archived."""
+    pending = output_dir / _INCOMPLETE
+    if pending.exists() or pending.is_symlink():
+        raise ValueError(f"{pending}: incomplete export, rerun fitted_to_unet_labels.py")
     expected = None
     for name in ("validity", "cos", "grad_mag", "dir_z", "dir_y", "dir_x"):
         path = output_dir / f"{name}.tif"
@@ -145,7 +158,7 @@ def main() -> None:
     p.add_argument("--output-dir", required=True,
                    help="Output directory for label TIFs")
     p.add_argument("--check-only", action="store_true",
-                   help="Check existing TIFF headers without writing. Compare with the local fit if present.")
+                   help="Check export completion and TIFF headers. Compare with the local fit if present.")
     args = p.parse_args()
     if args.check_only:
         try:
