@@ -212,12 +212,86 @@ def test_separate_linked_inputs_still_dispatch(tmp_path):
         assert log.read_bytes().split(b"\0")[2] == os.fsencode(path)
 
 
+def _fit_outputs(sample):
+    (sample / "fitted.zarr").mkdir(parents=True)
+    tifs = sample / "fitted_tif"
+    tifs.mkdir()
+    for name in ("normal", "winding", "validity", "density"):
+        (tifs / f"{name}.tif").write_bytes(b"volume")
+    (sample / "fit_data_stats.json").write_text("{}")
+
+
+@pytest.mark.parametrize("missing", ["validity", "density", "stats"])
+def test_interrupted_fit_resumes_at_fit_data(tmp_path, missing):
+    out = tmp_path / "batch"
+    sample = out / "one"
+    source = tmp_path / "one.tif"
+    source.write_bytes(b"input")
+    _fit_outputs(sample)
+    (sample / "stats.json").write_text("{}")
+    (sample / "fit_data_stats.json").unlink()
+    if missing == "validity":
+        (sample / "fitted_tif/validity.tif").unlink()
+    if missing != "stats":
+        (sample / "fitted_tif/density.tif").unlink()
+    result = _batch(tmp_path, out, source)
+    assert result.returncode != 0  # worker stub fails at the first pending step
+    logs = sample / "logs"
+    assert b"lasagna_fit_data.py" in (logs / "fit_data.log").read_bytes()
+    assert not (logs / "unet_labels.log").exists()
+    assert not (logs / "prep1.log").exists()
+
+
+@pytest.mark.parametrize("damage", [
+    "normal", "winding", "validity", "density", "empty", "zarr", "truncated", "broken",
+    "no-analysis", "no-input",
+])
+def test_ambiguous_fit_stops_before_dispatch(tmp_path, damage):
+    out = tmp_path / "batch"
+    sample = out / "one"
+    source = tmp_path / "one.tif"
+    _fit_outputs(sample)
+    stats = sample / "fit_data_stats.json"
+    if damage != "no-input":
+        source.write_bytes(b"input")
+    if damage != "no-analysis":
+        (sample / "stats.json").write_text("{}")
+    if damage in ("no-analysis", "no-input"):
+        stats.unlink()
+    elif damage == "truncated":
+        stats.write_text('{"losses":')
+    elif damage == "broken":
+        stats.unlink()
+        stats.symlink_to("missing")
+    elif damage == "empty":
+        (sample / "fitted_tif/density.tif").write_bytes(b"")
+    elif damage == "zarr":
+        (sample / "fitted.zarr").rmdir()
+    else:
+        (sample / f"fitted_tif/{damage}.tif").unlink()
+    result = _batch(tmp_path, out, "other.tif", source)
+    assert result.returncode != 0
+    assert str(sample) in result.stderr and "fit_data" in result.stderr
+    assert not (out / "other/logs").exists()
+    assert not (sample / "logs").exists()
+
+
+def test_complete_fit_needs_no_original_input(tmp_path):
+    out = tmp_path / "batch"
+    sample = out / "one"
+    _fit_outputs(sample)
+    result = _batch(tmp_path, out, tmp_path / "one.tif")
+    assert result.returncode != 0  # label worker stub
+    assert b"fitted_to_unet_labels.py" in (sample / "logs/unet_labels.log").read_bytes()
+    assert not (sample / "logs/fit_data.log").exists()
+
+
 @pytest.mark.parametrize("reverse", [False, True])
 @pytest.mark.parametrize("stage, marker", [
     ("prep1", None), ("prep2", None), ("fit", None), ("analyze", None),
     ("fit_data", None), ("unet_labels", None),
     ("fit_data", "stats.json"), ("unet_labels", "stats.json"),
-    ("unet_labels", "fitted_tif/winding.tif"),
+    ("unet_labels", "complete"), ("fit_data", "interrupted"),
 ])
 def test_log_alias_stops_entire_batch(tmp_path, stage, marker, reverse):
     out = tmp_path / "batch"
@@ -228,8 +302,13 @@ def test_log_alias_stops_entire_batch(tmp_path, stage, marker, reverse):
     second.write_bytes(b"second")
     log = sample / "logs" / f"{stage}.log"
     log.parent.mkdir(parents=True)
-    if marker:
-        (sample / marker).parent.mkdir(exist_ok=True)
+    if marker == "complete":
+        _fit_outputs(sample)
+    elif marker == "interrupted":
+        (sample / "stats.json").touch()
+        (sample / "fitted_tif").mkdir()
+        (sample / "fitted_tif/winding.tif").touch()
+    elif marker:
         (sample / marker).touch()
     if reverse:
         os.link(second, log)
@@ -260,7 +339,7 @@ def test_log_link_through_new_work_dir_cannot_overwrite_own_input(tmp_path):
 
 
 @pytest.mark.parametrize("marker, stage", [
-    ("stats.json", "fit_data"), ("fitted_tif/winding.tif", "unet_labels"),
+    ("stats.json", "fit_data"), ("complete", "unet_labels"),
     ("unet_labels/validity.tif", None),
 ])
 def test_resume_ignores_unused_log_links(tmp_path, marker, stage):
@@ -270,10 +349,13 @@ def test_resume_ignores_unused_log_links(tmp_path, marker, stage):
     source.write_bytes(b"original")
     logs = sample / "logs"
     logs.mkdir(parents=True)
-    (sample / marker).parent.mkdir(exist_ok=True)
-    if stage:
+    if marker == "complete":
+        _fit_outputs(sample)
+        (logs / "fit_data.log").symlink_to(source)
+    elif stage:
         (sample / marker).touch()
     else:
+        (sample / marker).parent.mkdir()
         # Even a broken validity link goes through check-only, without logs.
         (sample / marker).symlink_to("missing")
     (logs / "prep1.log").symlink_to(source)

@@ -13,15 +13,20 @@
 # even via symlinks. Keep input TIFFs and links used to reach them outside
 # all sample directories. Logs written by this run must not link to any
 # input TIFF. A rejected batch can leave empty directories.
+# Without final labels, resume at label conversion only after fit_data wrote
+# its stats and all four TIFFs. An interrupted export needs stats.json and
+# the original input to repeat step 5. Inspect conflicting outputs first.
 # Each sample gets its own output directory:
 #   <output_root>/sample_00033/
 #     ├── winding.zarr
 #     ├── normals.zarr
 #     ├── work/           (intermediate files from prep2)
 #     ├── fit_output/     (model.pt, snapshots)
-#     ├── vis/            (OBJ/MTL/PNG visualization + stats.json)
+#     ├── vis/            (OBJ/MTL/PNG visualization)
+#     ├── stats.json      (analysis results)
 #     ├── fitted.zarr     (dense normal/winding/validity/density volumes)
 #     ├── fitted_tif/     (same as fitted.zarr but as multi-layer TIFs)
+#     ├── fit_data_stats.json (written after the fitted volumes)
 #     ├── unet_labels/    (UNet training labels: cos, grad_mag, dir_{z,y,x}, validity)
 #     └── logs/
 #         ├── prep1.log
@@ -68,6 +73,7 @@ done
 # Pass the original paths on fd 3 so the names and paths together cannot
 # exceed the argument size limit. Keep stdin for the Python script.
 printf '%s\0' "$@" | python3 -IS - "$OUTPUT_ROOT" "${labels[@]}" 3<&0 <<'PYTHON'
+import json
 import os
 import sys
 from pathlib import Path
@@ -122,13 +128,37 @@ def check_route(source, own_label=None):
         parent = path
 
 
-def pending_logs(sample):
+def pending_logs(sample, source):
     # Match run_sample's resume checks, including a broken validity link.
     if os.path.lexists(sample / "unet_labels/validity.tif"):
         return ()
-    if (sample / "fitted_tif/winding.tif").is_file():
+
+    # fit_data writes winding.tif second, then validity, density and finally
+    # the stats. Never overwrite an apparently finished but inconsistent fit.
+    stats = sample / "fit_data_stats.json"
+    store = sample / "fitted.zarr"
+    tifs = sample / "fitted_tif"
+    if os.path.lexists(stats):
+        try:
+            valid = stats.is_file() and isinstance(json.loads(stats.read_bytes()), dict)
+        except ValueError:
+            valid = False
+        if not valid:
+            sys.exit(f"Invalid fit_data results at {stats}. Inspect the export before retrying.")
+        if not store.is_dir():
+            sys.exit(f"Missing fit_data store {store}. Inspect the export before retrying.")
+        for name in ("normal", "winding", "validity", "density"):
+            path = tifs / f"{name}.tif"
+            if not path.is_file() or not path.stat().st_size:
+                sys.exit(f"Missing or empty fit_data output {path}. Inspect the export before retrying.")
         return ("unet_labels",)
-    if (sample / "stats.json").is_file():
+
+    analyzed = (sample / "stats.json").is_file()
+    if os.path.lexists(store) or os.path.lexists(tifs):
+        if not analyzed or not os.path.isfile(source):
+            sys.exit(f"Incomplete fit_data export in {sample}. Retrying step 5 requires "
+                     f"{sample / 'stats.json'} and input {source!r}.")
+    if analyzed:
         return ("fit_data", "unet_labels")
     return ("prep1", "prep2", "fit", "analyze", "fit_data", "unet_labels")
 
@@ -148,11 +178,12 @@ try:
 
     # Shell redirection truncates the file before the stage can check it.
     # Compare against every input, including those of later workers.
-    for label in labels:
+    for label, source in zip(labels, map(os.fsdecode, inputs)):
         sample = Path(root) / label
+        stages = pending_logs(sample, source)
         if not os.path.lexists(sample / "logs"):
             continue
-        for stage in pending_logs(sample):
+        for stage in stages:
             log = sample / "logs" / f"{stage}.log"
             try:
                 # Resolve links through e.g. work/.. even before mkdir -p.
@@ -196,7 +227,7 @@ run_sample() {
         return 0
     fi
 
-    if [[ -f "${outdir}/fitted_tif/winding.tif" ]]; then
+    if [[ -f "${outdir}/fit_data_stats.json" ]]; then
         echo "[${label}] steps 1-5 done, running unet_labels only..."
         # Jump straight to step 6
         echo "[${label}] Step 6/6: unet_labels"
