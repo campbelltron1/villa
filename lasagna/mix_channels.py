@@ -4,7 +4,8 @@ Cherry-pick channels from a secondary zarr (``--other``) while taking
 the remaining channels from a primary zarr (``--base``).  Both inputs
 must share the same ``scaledown`` and spatial shape.  When their
 ``crop_xyzwhd`` regions differ the output is restricted to the
-intersection.
+intersection. The output replaces any existing store and must be separate
+from both inputs.
 
 Example::
 
@@ -19,15 +20,91 @@ from __future__ import annotations
 import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import os
+from pathlib import Path, PurePosixPath
+import posixpath
+import re
 import threading
 import time
+from urllib.parse import unquote, urlsplit
 
 import numpy as np
+from vc_reader import to_s3
 from vc_reader.reader import ZarrReader, ZarrWriter, open_zarr
+from vc_reader.reader.auth import is_remote
 
 
 CHUNK_SPATIAL = 32  # chunk size for all spatial dims
 WORK_TILE = 128     # work unit tile size (multiple of CHUNK_SPATIAL)
+
+
+def _contains(root: Path, path: Path) -> bool:
+    """Compare directory identities, including missing children and case aliases."""
+    path = path.resolve()
+    return any(p.exists() and root.samefile(p) for p in (path, *path.parents))
+
+
+def _local_overlap(output: Path, source: Path) -> bool:
+    # Parent creation may write inside the source even before a "..".
+    for part in (output, *output.absolute().parents):
+        if _contains(source, part):
+            return True
+        if part.exists():
+            break
+    # Overwrite unlinks a final symlink, even if its target is elsewhere.
+    if output.is_symlink() and _contains(source, output.absolute().parent):
+        return True
+    output = output.resolve()
+    if not output.exists():
+        return False
+
+    # Removing a directory on the route to the input can break later chunk
+    # reads even when the final resolved store is outside that directory.
+    pending = [source.absolute()]
+    seen = set()
+    while pending:
+        path = pending.pop()
+        for part in (path, *path.parents):
+            if part in seen:
+                break
+            seen.add(part)
+            if _contains(output, part):
+                return True
+            if part.is_symlink():
+                pending.append(part.parent / part.readlink())
+    return False
+
+
+def _s3_paths(location: str) -> tuple[PurePosixPath, ...]:
+    """Compare bucket and key components across S3, regional and HTTPS URLs."""
+    url = urlsplit(to_s3(location) or location)
+    bucket = url.hostname or ""
+    key = url.path
+    if url.scheme in ("http", "https"):
+        match = re.fullmatch(r"(?:(.+)\.)?s3(?:\.dualstack)?(?:[.-][^.]+)?\.amazonaws\.com(?:\.cn)?", bucket)
+        if not match:
+            return ()
+        bucket = match[1]
+        if not bucket:
+            bucket, _, key = key.lstrip("/").partition("/")
+    elif url.scheme != "s3" and not url.scheme.startswith("s3+"):
+        return ()
+    # Listing uses literal keys, while HTTP reads can decode and normalize URLs.
+    literal = PurePosixPath(bucket, key.lstrip("/"))
+    normalized = posixpath.normpath("/" + unquote(key).lstrip("/"))
+    return literal, PurePosixPath(bucket, normalized.lstrip("/"))
+
+
+def _overlaps(output: str, source: str) -> bool:
+    if not is_remote(output):
+        return not is_remote(source) and _local_overlap(Path(output), Path(source))
+    # Only s3:// destinations support remote overwrite.
+    if not output.startswith("s3://") or not is_remote(source):
+        return False
+    destinations, sources = _s3_paths(output), _s3_paths(source)
+    return any(
+        dst.is_relative_to(src) or src.is_relative_to(dst)
+        for dst in destinations for src in sources
+    )
 
 
 def _parse_params(arr: ZarrReader) -> dict:
@@ -93,7 +170,7 @@ def main():
     ap = argparse.ArgumentParser(description="Mix channels from two prediction zarrs")
     ap.add_argument("--base", required=True, help="Primary zarr (default source)")
     ap.add_argument("--other", required=True, help="Secondary zarr")
-    ap.add_argument("--output", required=True, help="Output zarr path")
+    ap.add_argument("--output", required=True, help="Output zarr to replace, separate from both inputs")
     ap.add_argument(
         "--channels-other",
         nargs="+",
@@ -109,6 +186,11 @@ def main():
     # --- Open sources ---
     base = open_zarr(args.base)
     other = open_zarr(args.other)
+
+    # The writer removes the destination before the first chunk is read.
+    for name, reader in (("--base", base), ("--other", other)):
+        if _overlaps(args.output, reader.location):
+            raise ValueError(f"--output must not overlap {name}")
 
     base_params = _parse_params(base)
     other_params = _parse_params(other)

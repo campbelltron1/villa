@@ -113,13 +113,75 @@ def _czyx(path: Path, data: np.ndarray, channels) -> Path:
     return path
 
 
-def test_mix_channels_takes_named_channel_from_other(tmp_path, monkeypatch):
-    base = _czyx(tmp_path / "base.zarr", np.stack([_volume(seed=3), _volume(seed=4)]), ["cos", "grad_mag"])
-    other = _czyx(tmp_path / "other.zarr", np.stack([_volume(seed=5), _volume(seed=6)]), ["cos", "grad_mag"])
-    output = tmp_path / "out.zarr"
+def _run_mix(monkeypatch, base, other, output):
     monkeypatch.setattr(sys, "argv", ["mix", "--base", str(base), "--other", str(other), "--output", str(output),
                                       "--channels-other", "grad_mag", "--workers", "2"])
     mix_channels.main()
+
+
+@pytest.mark.parametrize("destination", ["base", "other", "parent", "child", "missing"])
+def test_mix_channels_preserves_inputs_on_overlap(tmp_path, monkeypatch, destination):
+    inputs = tmp_path / "inputs"
+    base = _czyx(inputs / "base", _volume()[None], ["cos"])
+    other = _czyx(inputs / "other", _volume()[None], ["grad_mag"])
+    output = {
+        "base": base,
+        "other": other,
+        "parent": inputs,
+        "child": other / "new",
+        "missing": tmp_path / "absent" / ".." / "inputs",
+    }[destination]
+
+    def snapshot():
+        return {p: p.read_bytes() for p in inputs.rglob("*") if p.is_file()}
+
+    before = snapshot()
+    with pytest.raises(ValueError, match="overlap"):
+        _run_mix(monkeypatch, base, other, output)
+    assert snapshot() == before
+    assert not (tmp_path / "absent").exists()
+
+
+def test_mix_channels_protects_link_and_target(tmp_path, monkeypatch):
+    base = _czyx(tmp_path / "base", _volume()[None], ["cos"])
+    other = _czyx(tmp_path / "other", _volume()[None], ["grad_mag"])
+    links = tmp_path / "links"
+    links.mkdir()
+    try:
+        (links / "source").symlink_to(other, target_is_directory=True)
+        alias = tmp_path / "alias"
+        alias.symlink_to(links / "source", target_is_directory=True)
+    except OSError:
+        pytest.skip("directory symlinks unavailable")
+
+    for output in (links, other, alias / "new"):
+        with pytest.raises(ValueError, match="overlap"):
+            _run_mix(monkeypatch, base, alias, output)
+        assert alias.samefile(other)
+        assert not (other / "new").exists()
+
+
+def test_mix_channels_checks_s3_prefixes_without_local_path_resolution():
+    overlaps = mix_channels._overlaps
+    output = "s3://example/mixed"
+    assert overlaps(output, output + "/")
+    assert overlaps(output, "s3+us-west-2://example/mixed/input")
+    assert overlaps(output + "/child", "https://example.s3.amazonaws.com/mixed")
+    assert overlaps(output, "https://s3.amazonaws.com/example/mixed%2Finput")
+    assert overlaps(output, "s3://example/mixed/../raw-key")
+    assert not overlaps(output, "s3://example/mixed-other")
+    assert not overlaps(output, "s3://another/mixed")
+    assert not overlaps("mixed", "https://example.org/mixed")
+
+
+@pytest.mark.parametrize("replace", [False, True])
+def test_mix_channels_takes_named_channel_from_other(tmp_path, monkeypatch, replace):
+    base = _czyx(tmp_path / "base.zarr", np.stack([_volume(seed=3), _volume(seed=4)]), ["cos", "grad_mag"])
+    other = _czyx(tmp_path / "other.zarr", np.stack([_volume(seed=5), _volume(seed=6)]), ["cos", "grad_mag"])
+    output = tmp_path / "out.zarr"
+    if replace:
+        _czyx(output, _volume()[None], ["stale"])
+    _run_mix(monkeypatch, base, other, output)
     mixed = open_zarr(output)
     np.testing.assert_array_equal(mixed[0], open_zarr(base)[0])
     np.testing.assert_array_equal(mixed[1], open_zarr(other)[1])
