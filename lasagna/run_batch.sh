@@ -63,7 +63,14 @@ run_sample() {
     mkdir -p "$logdir" "${outdir}/work"
 
     # Skip logic: three-tier
-    if [[ -f "${outdir}/unet_labels/validity.tif" ]]; then
+    local marker="${outdir}/unet_labels/validity.tif"
+    if [[ -e "$marker" || -L "$marker" ]]; then
+        python "${SRC}/lasagna/fitted_to_unet_labels.py" --check-only \
+            --input "${outdir}/fitted.zarr" \
+            --output-dir "${outdir}/unet_labels" || {
+                echo "[${label}] FAILED at unet_labels. Inspect or move the existing labels before retrying." >&2
+                return 1
+            }
         echo "[${label}] already complete (unet_labels done), skipping."
         return 0
     fi

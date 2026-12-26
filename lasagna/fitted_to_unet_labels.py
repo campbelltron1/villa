@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 from pathlib import Path
+import struct
 
 import numpy as np
 from vc_reader import images
@@ -77,14 +78,82 @@ def convert(input_path: str, output_dir: str) -> None:
     print(f"[fitted_to_unet_labels] done: {out}", flush=True)
 
 
+def _label_layout(path: Path) -> tuple[str, tuple[int, int, int]]:
+    """Read the storage format and ZYX shape without decoding pixel data."""
+    import tifffile
+
+    direction = path.name.startswith("dir_")
+    if not path.is_file():
+        raise ValueError("missing label file")
+    with tifffile.TiffFile(path) as tif:
+        if len(tif.series) != 1 or tif.series[0].dtype != np.float32:
+            raise ValueError("expected a single float32 stack")
+        series = tif.series[0]
+        if series.size != sum(page.size for page in tif.pages):
+            raise ValueError("TIFF pages do not cover the recorded shape")
+        size = tif.filehandle.size
+        for page in tif.pages:
+            for offset, count in zip(page.dataoffsets, page.databytecounts, strict=True):
+                if offset <= 0 or count <= 0 or offset + count > size:
+                    raise ValueError("missing or truncated TIFF data")
+
+        # The original tifffile exporter recorded ZYX and Z2YX in shaped metadata.
+        if series.kind == "shaped":
+            shape = series.shape
+            if direction:
+                if len(shape) != 4 or shape[1] != 2:
+                    raise ValueError("expected a Z2YX direction stack")
+                shape = (shape[0], *shape[2:])
+            if len(shape) != 3:
+                raise ValueError("expected a ZYX stack")
+            return "shaped", shape
+
+        # Series shape alone confuses a single YXS image with a ZYX volume.
+        first = tif.pages[0]
+        y, x = first.imagelength, first.imagewidth
+        samples = 2 if direction else 1
+        for page in tif.pages:
+            if (page.imagelength, page.imagewidth, page.samplesperpixel) != (y, x, samples):
+                raise ValueError(f"expected {samples} sample(s) per pixel on every {y}x{x} page")
+        return "pages", (len(tif.pages), y, x)
+
+
+def check_labels(input_path: Path, output_dir: Path) -> None:
+    """Check all six labels before skipping a sample, even if the fit was archived."""
+    expected = None
+    for name in ("validity", "cos", "grad_mag", "dir_z", "dir_y", "dir_x"):
+        path = output_dir / f"{name}.tif"
+        try:
+            layout = _label_layout(path)
+        except (OSError, ValueError, IndexError, struct.error) as exc:
+            raise ValueError(f"{path}: {exc}") from exc
+        if expected is None:
+            expected = layout
+        elif layout != expected:
+            raise ValueError(f"{path}: got {layout}, expected {expected} to match validity.tif")
+
+    if input_path.exists() or input_path.is_symlink():
+        winding = tuple(open_group(input_path)["winding"].shape)
+        if expected[1] != winding:
+            raise ValueError(f"{output_dir}: label shape {expected[1]} does not match winding {winding}")
+
+
 def main() -> None:
     p = argparse.ArgumentParser(
         description="Convert fitted.zarr to UNet training label TIFs")
     p.add_argument("--input", required=True, help="Path to fitted.zarr")
     p.add_argument("--output-dir", required=True,
                    help="Output directory for label TIFs")
+    p.add_argument("--check-only", action="store_true",
+                   help="Check existing TIFF headers without writing. Compare with the local fit if present.")
     args = p.parse_args()
-    convert(args.input, args.output_dir)
+    if args.check_only:
+        try:
+            check_labels(Path(args.input), Path(args.output_dir))
+        except (ImportError, OSError, ValueError, KeyError, RuntimeError) as exc:
+            p.exit(1, f"Cannot verify labels in {args.output_dir}: {exc}\n")
+    else:
+        convert(args.input, args.output_dir)
 
 
 if __name__ == "__main__":
