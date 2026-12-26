@@ -352,6 +352,67 @@ def test_log_alias_stops_entire_batch(tmp_path, stage, marker, reverse):
     assert second.read_bytes() == b"second"
 
 
+@pytest.mark.parametrize("name, stage", [
+    ("stats.json", "fit_data"), ("fit_data_stats.json", "unet_labels"),
+])
+@pytest.mark.parametrize("owner", ["self", "earlier", "later"])
+def test_log_cannot_overwrite_checkpoint(tmp_path, name, stage, owner):
+    out = tmp_path / "batch"
+    sample = out / "one"
+    log = sample / "logs" / f"{stage}.log"
+    log.parent.mkdir(parents=True)
+    checkpoint = (sample if owner == "self" else out / "two") / name
+    if name == "fit_data_stats.json":
+        _fit_outputs(checkpoint.parent)
+    else:
+        checkpoint.parent.mkdir(exist_ok=True)
+        checkpoint.write_text('{"losses": {}}')
+    original = checkpoint.read_bytes()
+    if owner == "self":
+        log.symlink_to(f"../{name}")
+    else:
+        # Even a completed sample can lose its stats to another worker.
+        (checkpoint.parent / "unet_labels").mkdir()
+        (checkpoint.parent / "unet_labels/validity.tif").touch()
+        os.link(checkpoint, log)
+
+    files = ("two.tif", "one.tif") if owner == "earlier" else ("one.tif", "two.tif")
+    result = _batch(tmp_path, out, *files)
+    assert result.returncode != 0
+    assert str(log) in result.stderr and str(checkpoint) in result.stderr
+    assert not (sample / "work").exists()
+    assert not (out / "two/work").exists()
+    assert checkpoint.read_bytes() == original
+
+
+@pytest.mark.parametrize("name", ["stats.json", "fit_data_stats.json"])
+def test_log_cannot_target_future_checkpoint(tmp_path, name):
+    out = tmp_path / "batch"
+    log = out / "one/logs/unet_labels.log"
+    log.parent.mkdir(parents=True)
+    # Both checkpoints can appear before the label worker opens the log.
+    log.symlink_to(f"../work/../{name}")
+    result = _batch(tmp_path, out, "one.tif")
+    assert result.returncode != 0
+    assert str(log) in result.stderr and name in result.stderr
+    assert not (out / "one/work").exists()
+
+
+def test_unused_and_unrelated_checkpoint_links_still_dispatch(tmp_path):
+    out = tmp_path / "batch"
+    logs = out / "one/logs"
+    logs.mkdir(parents=True)
+    checkpoint = out / "one/stats.json"
+    checkpoint.write_text("{}")
+    (logs / "prep1.log").symlink_to(checkpoint)
+    other = tmp_path / "stats.json"
+    (logs / "fit_data.log").symlink_to(other)
+    result = _batch(tmp_path, out, "one.tif")
+    assert result.returncode != 0  # fit_data worker stub
+    assert b"lasagna_fit_data.py" in other.read_bytes()
+    assert checkpoint.read_text() == "{}"
+
+
 def test_log_link_through_new_work_dir_cannot_overwrite_own_input(tmp_path):
     source = tmp_path / "one.tif"
     source.write_bytes(b"original")

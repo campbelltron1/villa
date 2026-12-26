@@ -12,7 +12,8 @@
 # directories and checks that no sample path passes through another sample,
 # even via symlinks. Keep input TIFFs and links used to reach them outside
 # all sample directories. Logs written by this run must not link to any
-# input TIFF. A rejected batch can leave empty directories.
+# input TIFF or either stats file, including stats this batch will create.
+# A rejected batch can leave empty directories.
 # Without final labels, any existing stats.json or fit_data_stats.json must
 # contain a JSON object. Resume at label conversion only after fit_data wrote
 # its stats and all four TIFFs. An interrupted export needs stats.json and
@@ -81,6 +82,7 @@ from pathlib import Path
 from stat import S_ISLNK
 
 root, *labels = sys.argv[1:]
+stats_names = ("stats.json", "fit_data_stats.json")
 with os.fdopen(3, "rb") as stream:
     inputs = stream.read().split(b"\0")
 if len(inputs) != len(labels) + 1 or inputs.pop() != b"":
@@ -171,10 +173,39 @@ def pending_logs(sample, source):
     return ("prep1", "prep2", "fit", "analyze", "fit_data", "unet_labels")
 
 
+def check_log(log, protected_files):
+    # Resolve links through e.g. work/.. even before mkdir -p.
+    target = Path(os.path.realpath(log))
+    try:
+        info = target.stat()
+    except FileNotFoundError:
+        # A later stage can open the log after an earlier one wrote stats.
+        # No inode yet, so check the sample directory and filename.
+        name = target.name.lower() if sys.platform == "darwin" else target.name
+        if name not in stats_names or not target.parent.is_dir():
+            return
+        parent = target.parent.stat()
+        if (parent.st_dev, parent.st_ino) in destinations:
+            sys.exit(f"Log {str(log)!r} would overwrite checkpoint {str(target)!r}")
+        return
+    protected = protected_files.get((info.st_dev, info.st_ino))
+    if protected is not None:
+        sys.exit(f"Log {str(log)!r} would overwrite {protected}")
+
+
 try:
+    # Shell redirection truncates the file before the stage can check it.
+    # Include checkpoints of other workers, even those only checking labels.
+    protected_files = {}
     for label in labels:
+        sample = Path(root) / label
         check_route(os.path.join(root, label), label)
-    input_files = {}
+        for name in stats_names:
+            path = sample / name
+            if path.is_file():
+                info = path.stat()
+                protected_files[info.st_dev, info.st_ino] = f"checkpoint {str(path)!r}"
+
     for source in map(os.fsdecode, inputs):
         # Resuming a completed sample does not require its original TIFF.
         try:
@@ -182,25 +213,15 @@ try:
         except FileNotFoundError:
             continue
         check_route(source)
-        input_files[info.st_dev, info.st_ino] = source
+        protected_files[info.st_dev, info.st_ino] = f"input {source!r}"
 
-    # Shell redirection truncates the file before the stage can check it.
-    # Compare against every input, including those of later workers.
     for label, source in zip(labels, map(os.fsdecode, inputs)):
         sample = Path(root) / label
         stages = pending_logs(sample, source)
         if not os.path.lexists(sample / "logs"):
             continue
         for stage in stages:
-            log = sample / "logs" / f"{stage}.log"
-            try:
-                # Resolve links through e.g. work/.. even before mkdir -p.
-                info = os.stat(os.path.realpath(log))
-            except FileNotFoundError:
-                continue
-            source = input_files.get((info.st_dev, info.st_ino))
-            if source is not None:
-                sys.exit(f"Log {str(log)!r} would overwrite input {source!r}")
+            check_log(sample / "logs" / f"{stage}.log", protected_files)
 except OSError as exc:
     sys.exit(f"Cannot check batch path: {exc}")
 PYTHON
