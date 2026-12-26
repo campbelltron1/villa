@@ -87,7 +87,7 @@ def test_invalid_direction_stack(tmp_path, damage):
         labels.check_labels(tmp_path / "absent", out)
 
 
-@pytest.mark.parametrize("stop_after", [1, 2, 3, 4, 5])
+@pytest.mark.parametrize("stop_after", [1, 2, 3, 4, 5, 6])
 def test_interrupted_overwrite_requires_new_export(tmp_path, monkeypatch, stop_after):
     src, out = tmp_path / "fitted.zarr", tmp_path / "labels"
     field = np.ones((2, 5, 7), dtype=np.float32)
@@ -96,7 +96,8 @@ def test_interrupted_overwrite_requires_new_export(tmp_path, monkeypatch, stop_a
                        ("validity", field), ("density", field)):
         fitted.create_array(name, shape=data.shape, chunks=data.shape, dtype=np.float32)[...] = data
 
-    _write_labels(out, field.shape)
+    fitted.attrs.put({"lasagna_fit_sha256": "a" * 64})
+    labels.convert(str(src), str(out))
     labels.check_labels(src, out)
     write = images.write_tiff
     written = []
@@ -111,15 +112,64 @@ def test_interrupted_overwrite_requires_new_export(tmp_path, monkeypatch, stop_a
         patch.setattr(images, "write_tiff", interrupt)
         with pytest.raises(InterruptedError):
             labels.convert(str(src), str(out))
-    assert "validity.tif" not in written
+    assert ("validity.tif" in written) == (stop_after == 6)
+    assert not (out / "lasagna_fit.sha256").exists()
     for fit in (src, tmp_path / "archived"):
         with pytest.raises(ValueError, match="incomplete"):
             labels.check_labels(fit, out)
 
     labels.convert(str(src), str(out))
     labels.check_labels(src, out)
-    assert len(list(out.iterdir())) == 6
+    assert len(list(out.glob("*.tif"))) == 6
     np.testing.assert_array_equal(images.read(out / "validity.tif", page=0), field[0])
+
+
+def test_same_shape_refit_requires_fresh_labels(tmp_path):
+    from lasagna_fit_data import _write_fit_zarr
+
+    src, out = tmp_path / "fitted.zarr", tmp_path / "labels"
+    field = np.ones((2, 5, 7), dtype=np.float32)
+    normal = np.stack((field, field, field))
+
+    def refit(density):
+        _write_fit_zarr(src, normal, field, field, density, (0, 0, 0), (1, 1, 1))
+
+    refit(field)
+    labels.convert(str(src), str(out))
+    before = {p: p.read_bytes() for p in out.iterdir()}
+    refit(field.copy())
+    labels.check_labels(src, out)
+
+    refit(field * 2)
+    with pytest.raises(ValueError, match="rerun fitted_to_unet_labels"):
+        labels.check_labels(src, out)
+    assert {p: p.read_bytes() for p in out.iterdir()} == before
+    labels.check_labels(tmp_path / "archived", out)
+
+    labels.convert(str(src), str(out))
+    labels.check_labels(src, out)
+    assert (images.read(out / "grad_mag.tif", page=0) == 2).all()
+
+
+def test_only_one_side_has_fit_digest(tmp_path):
+    src, out = tmp_path / "fitted.zarr", tmp_path / "labels"
+    shape = (2, 5, 7)
+    fitted = create_group(src, attrs={"lasagna_fit_sha256": "a" * 64})
+    for name in ("normal", "winding", "validity", "density"):
+        dims = (3, *shape) if name == "normal" else shape
+        fitted.create_array(name, shape=dims, chunks=dims, dtype=np.float32)
+
+    _write_labels(out, shape)
+    with pytest.raises(ValueError, match="lasagna_fit.sha256"):
+        labels.check_labels(src, out)
+    labels.convert(str(src), str(out))
+    labels.check_labels(src, out)
+    fitted.attrs.put({})
+    with pytest.raises(ValueError, match="lasagna_fit.sha256"):
+        labels.check_labels(src, out)
+    labels.convert(str(src), str(out))
+    labels.check_labels(src, out)
+    assert not (out / "lasagna_fit.sha256").exists()
 
 
 def test_interrupted_fit_cannot_overwrite_or_validate_labels(tmp_path):

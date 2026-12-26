@@ -8,6 +8,11 @@ Each TIF has one page per Z slice, with direction samples last:
   dir_x.tif     (Z, Y, X, 2) float32  — direction encoding in YZ plane
   validity.tif  (Z, Y, X) float32  — binary validity mask
 
+Keep lasagna_fit.sha256 with the TIFFs when copying a new export. Batch resume
+compares it with the completed fit, so a same-shape refit with changed fields
+requires a fresh export. Older pairs without either digest and labels archived
+without their fit still use the layout checks.
+
 Usage:
   python fitted_to_unet_labels.py \\
       --input fitted.zarr \\
@@ -17,6 +22,7 @@ from __future__ import annotations
 
 import argparse
 from pathlib import Path
+import re
 import struct
 
 import numpy as np
@@ -24,6 +30,7 @@ from vc_reader import images
 from vc_reader.reader import ZarrGroup, open_group
 
 _INCOMPLETE = ".unet_labels.incomplete"
+_FIT_RECORD = "lasagna_fit.sha256"
 
 
 def _encode_dir(gx: np.ndarray, gy: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -58,10 +65,23 @@ def _open_fit(input_path: str | Path, label_shape: tuple[int, int, int] | None =
     return root
 
 
+def _fit_record(root: ZarrGroup) -> bytes | None:
+    if "lasagna_fit_sha256" not in root.attrs:
+        return None
+    digest = root.attrs["lasagna_fit_sha256"]
+    if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+        raise ValueError("invalid lasagna_fit_sha256 in fitted volume")
+    return (digest + "\n").encode("ascii")
+
+
 def convert(input_path: str, output_dir: str) -> None:
     print(f"[fitted_to_unet_labels] reading {input_path}", flush=True)
     root = _open_fit(input_path)
+    expected_record = _fit_record(root)
     out = Path(output_dir)
+    record = out / _FIT_RECORD
+    if record.is_symlink() or (record.exists() and not record.is_file()):
+        raise ValueError(f"{record}: expected a regular file")
     out.mkdir(parents=True, exist_ok=True)
 
     normal = np.array(root["normal"])      # (3, Z, Y, X) float32
@@ -93,6 +113,8 @@ def convert(input_path: str, output_dir: str) -> None:
     if pending.is_symlink() or any(pending.iterdir()):
         raise ValueError(f"{pending}: expected an empty marker directory")
 
+    # A partial export must never carry a matching record. Legacy fits have none.
+    record.unlink(missing_ok=True)
     write("cos.tif", cos_label)
     write("grad_mag.tif", grad_mag_label)
     write("dir_z.tif", np.stack(_encode_dir(nx, ny), axis=-1))
@@ -100,6 +122,9 @@ def convert(input_path: str, output_dir: str) -> None:
     write("dir_x.tif", np.stack(_encode_dir(ny, nz), axis=-1))
     # run_batch.sh uses this file as the completion marker.
     write("validity.tif", validity.astype(np.float32))
+    if expected_record is not None:
+        with record.open("xb") as stream:
+            stream.write(expected_record)
     pending.rmdir()
 
     print(f"[fitted_to_unet_labels] done: {out}", flush=True)
@@ -163,7 +188,13 @@ def check_labels(input_path: Path, output_dir: Path) -> None:
             raise ValueError(f"{path}: got {layout}, expected {expected} to match validity.tif")
 
     if input_path.exists() or input_path.is_symlink():
-        _open_fit(input_path, expected[1])
+        expected_record = _fit_record(_open_fit(input_path, expected[1]))
+        record = output_dir / _FIT_RECORD
+        if expected_record is None and not record.exists() and not record.is_symlink():
+            return  # Legacy pair.
+        if (expected_record is None or record.is_symlink() or not record.is_file()
+                or record.stat().st_size != len(expected_record) or record.read_bytes() != expected_record):
+            raise ValueError(f"{record}: labels do not match {input_path}, rerun fitted_to_unet_labels.py")
 
 
 def main() -> None:

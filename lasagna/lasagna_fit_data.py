@@ -8,6 +8,7 @@ the normal/winding field that a given surface model implies.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 from pathlib import Path
 
@@ -148,6 +149,33 @@ def _write_normal_vis_slices(
 			d_fname = f"density_z{z:04d}.tif"
 			images.write_tiff(str(out / d_fname), density[z].astype(np.float32))
 			print(f"[fit_data] wrote {d_fname}", flush=True)
+
+
+def _write_fit_zarr(out: Path, normal: np.ndarray, winding: np.ndarray,
+					validity: np.ndarray, density: np.ndarray,
+					origin: tuple[float, float, float], spacing: tuple[float, float, float]) -> None:
+	# A newly created array can return fill values before its chunks are written.
+	root = create_group(out, attrs={"lasagna_fit_incomplete": True}, version=2, overwrite=True)
+	chunks = tuple(min(64, n) for n in winding.shape)
+	# Identify the four label inputs without rereading chunks at export or resume.
+	digest = hashlib.sha256()
+	for name, field in (("normal", normal), ("winding", winding),
+						("validity", validity), ("density", density)):
+		data = np.ascontiguousarray(field, dtype=np.float32)
+		array = root.create_array(
+			name, shape=data.shape, chunks=(3, *chunks) if name == "normal" else chunks,
+			dtype=np.float32, overwrite=True,
+		)
+		array[:] = data
+		digest.update(data)
+
+	# Replace the incomplete marker only after all four fields are written.
+	root.attrs.put({
+		"origin_fullres": list(origin),
+		"spacing": list(spacing),
+		"size": list(winding.shape),
+		"lasagna_fit_sha256": digest.hexdigest(),
+	})
 
 
 # ---------------------------------------------------------------------------
@@ -1058,39 +1086,8 @@ def fit_data_to_model(
 	# --- Write output zarr ---
 	if output_path is not None:
 		print(f"[fit_data] writing zarr output to {output_path}", flush=True)
-		out_path = Path(output_path)
-		# A newly created array can return fill values before its chunks are written.
-		root = create_group(out_path, attrs={"lasagna_fit_incomplete": True}, version=2, overwrite=True)
-		ds_n = root.create_array(
-			"normal", shape=final_normal.shape,
-			chunks=(3, min(64, Z), min(64, Y), min(64, X)),
-			dtype=np.float32, overwrite=True,
-		)
-		ds_n[:] = final_normal.astype(np.float32)
-		ds_w = root.create_array(
-			"winding", shape=final_winding.shape,
-			chunks=(min(64, Z), min(64, Y), min(64, X)),
-			dtype=np.float32, overwrite=True,
-		)
-		ds_w[:] = final_winding.astype(np.float32)
-		ds_v = root.create_array(
-			"validity", shape=final_validity.shape,
-			chunks=(min(64, Z), min(64, Y), min(64, X)),
-			dtype=np.float32, overwrite=True,
-		)
-		ds_v[:] = final_validity.astype(np.float32)
-		ds_d = root.create_array(
-			"density", shape=final_density.shape,
-			chunks=(min(64, Z), min(64, Y), min(64, X)),
-			dtype=np.float32, overwrite=True,
-		)
-		ds_d[:] = final_density.astype(np.float32)
-		# Replace the incomplete marker only after all four fields are written.
-		root.attrs.put({
-			"origin_fullres": list(origin),
-			"spacing": list(spacing),
-			"size": [Z, Y, X],
-		})
+		_write_fit_zarr(Path(output_path), final_normal, final_winding,
+						final_validity, final_density, origin, spacing)
 		print(f"[fit_data] wrote normal {final_normal.shape}, winding {final_winding.shape}, "
 			  f"validity {final_validity.shape}, density {final_density.shape}", flush=True)
 
