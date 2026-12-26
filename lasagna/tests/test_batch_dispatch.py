@@ -52,6 +52,50 @@ def test_symlink_alias_stops_entire_batch(tmp_path):
     assert not list(sample.iterdir())
 
 
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("route", ["nested", "linked-parent", "via-store"])
+def test_nested_output_stops_entire_batch(tmp_path, reverse, route):
+    out = tmp_path / "batch output"
+    sample = out / "one"
+    if route == "linked-parent":
+        out.mkdir()
+        sample.symlink_to("existing", target_is_directory=True)
+        sample = out / "existing"
+    store = sample / "winding.zarr"
+    store.mkdir(parents=True)
+    if route == "via-store":
+        # The final target is separate, but replacing the store breaks its path.
+        (store / "redirect").symlink_to(tmp_path, target_is_directory=True)
+        store = store / "redirect"
+    archive = store / "archive"
+    archive.mkdir()
+    (archive / "previous.tif").write_bytes(b"keep")
+    (out / "two").symlink_to(archive.relative_to(out), target_is_directory=True)
+
+    files = ["one_surface.tif", "two.tif"]
+    if reverse:
+        files.reverse()
+    result = _batch(tmp_path, out, "first.tif", *files)
+    assert result.returncode != 0
+    assert "overlap" in result.stderr and str(out / "one") in result.stderr
+    assert str(out / "two") in result.stderr
+    assert not any((out / label / "logs").exists() for label in ("first", "one", "two"))
+    assert (out / "two" / "previous.tif").read_bytes() == b"keep"
+
+
+def test_linked_siblings_still_dispatch(tmp_path):
+    out = tmp_path / "batch output"
+    out.mkdir()
+    for label in ("one", "one-more"):
+        target = tmp_path / "archive" / label
+        target.mkdir(parents=True)
+        (out / label).symlink_to(target, target_is_directory=True)
+    result = _batch(tmp_path, out, "one.tif", "one-more.tif")
+    assert result.returncode != 0  # prep1 intentionally fails
+    for label in ("one", "one-more"):
+        assert (out / label / "logs" / "prep1.log").is_file()
+
+
 def test_occupied_sample_path_stops_entire_batch(tmp_path):
     out = tmp_path / "batch output"
     out.mkdir()

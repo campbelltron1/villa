@@ -9,9 +9,10 @@
 #
 # Sample names (basename without .tif and optional _surface) must be unique
 # within the batch. Before starting workers, the launcher creates the sample
-# directories and checks that they are distinct. Keep input TIFFs and links
-# used to reach them outside all sample directories. A rejected batch can
-# leave empty directories. Each sample gets its own output directory:
+# directories and checks that no sample path passes through another sample,
+# even via symlinks. Keep input TIFFs and links used to reach them outside
+# all sample directories. A rejected batch can leave empty directories.
+# Each sample gets its own output directory:
 #   <output_root>/sample_00033/
 #     ├── winding.zarr
 #     ├── normals.zarr
@@ -102,13 +103,7 @@ for label in labels:
     destinations[key] = label
 
 
-def check_input(source):
-    # Resuming a completed sample does not require its original TIFF.
-    try:
-        os.stat(source)
-    except FileNotFoundError:
-        return
-
+def check_route(source, own_label=None):
     # Resolving just the final path would miss a link inside a store that
     # another worker replaces. Follow each link from its containing directory.
     pending = list(reversed(Path(source).absolute().parts))
@@ -120,16 +115,24 @@ def check_input(source):
             pending.extend(reversed(Path(os.readlink(path)).parts))
             continue
         label = destinations.get((info.st_dev, info.st_ino))
-        if label is not None:
-            sys.exit(f"Input {source!r} and sample directory {os.path.join(root, label)!r} overlap")
+        if label is not None and label != own_label:
+            kind = "Input" if own_label is None else "Sample directory"
+            sys.exit(f"{kind} {source!r} and sample directory {os.path.join(root, label)!r} overlap")
         parent = path
 
 
-for source in map(os.fsdecode, inputs):
-    try:
-        check_input(source)
-    except OSError as exc:
-        sys.exit(f"Cannot check input {source!r}: {exc}")
+try:
+    for label in labels:
+        check_route(os.path.join(root, label), label)
+    for source in map(os.fsdecode, inputs):
+        # Resuming a completed sample does not require its original TIFF.
+        try:
+            os.stat(source)
+        except FileNotFoundError:
+            continue
+        check_route(source)
+except OSError as exc:
+    sys.exit(f"Cannot check batch path: {exc}")
 PYTHON
 
 # Ensure vc tools are on PATH
