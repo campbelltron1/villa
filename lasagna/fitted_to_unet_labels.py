@@ -21,7 +21,7 @@ import struct
 
 import numpy as np
 from vc_reader import images
-from vc_reader.reader import open_group
+from vc_reader.reader import ZarrGroup, open_group
 
 _INCOMPLETE = ".unet_labels.incomplete"
 
@@ -41,12 +41,27 @@ def _encode_dir(gx: np.ndarray, gy: np.ndarray) -> tuple[np.ndarray, np.ndarray]
     return dir0.astype(np.float32), dir1.astype(np.float32)
 
 
+def _open_fit(input_path: str | Path, label_shape: tuple[int, int, int] | None = None) -> ZarrGroup:
+    """Validate the grid from metadata before NumPy can broadcast mismatched fields."""
+    root = open_group(input_path)
+    shape = root.array("winding").shape
+    if len(shape) != 3 or min(shape) < 1:
+        raise ValueError(f"{input_path}: winding must be a nonempty ZYX volume, got {shape}")
+    if label_shape is not None and label_shape != shape:
+        raise ValueError(f"{input_path}: label shape {label_shape} does not match winding {shape}")
+    for name, expected in (("normal", (3, *shape)), ("validity", shape), ("density", shape)):
+        actual = root.array(name).shape
+        if actual != expected:
+            raise ValueError(f"{input_path}: {name} shape {actual}, expected {expected} for winding {shape}")
+    return root
+
+
 def convert(input_path: str, output_dir: str) -> None:
+    print(f"[fitted_to_unet_labels] reading {input_path}", flush=True)
+    root = _open_fit(input_path)
     out = Path(output_dir)
     out.mkdir(parents=True, exist_ok=True)
 
-    print(f"[fitted_to_unet_labels] reading {input_path}", flush=True)
-    root = open_group(input_path)
     normal = np.array(root["normal"])      # (3, Z, Y, X) float32
     winding = np.array(root["winding"])    # (Z, Y, X) float32
     validity = np.array(root["validity"])  # (Z, Y, X) float32
@@ -146,9 +161,7 @@ def check_labels(input_path: Path, output_dir: Path) -> None:
             raise ValueError(f"{path}: got {layout}, expected {expected} to match validity.tif")
 
     if input_path.exists() or input_path.is_symlink():
-        winding = tuple(open_group(input_path)["winding"].shape)
-        if expected[1] != winding:
-            raise ValueError(f"{output_dir}: label shape {expected[1]} does not match winding {winding}")
+        _open_fit(input_path, expected[1])
 
 
 def main() -> None:

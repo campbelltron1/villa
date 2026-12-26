@@ -45,6 +45,31 @@ def test_labels_must_match_fit_and_each_other(tmp_path):
         labels.check_labels(src, out)
 
 
+@pytest.mark.parametrize("name, bad_shape", [
+    ("density", (1, 5, 7)),  # NumPy would silently repeat one plane.
+    ("validity", (2, 1, 7)),
+    ("normal", (3, 2, 5, 1)),
+    ("normal", (4, 2, 5, 7)),
+    ("winding", (5, 7)),
+])
+def test_inconsistent_fit_cannot_overwrite_or_validate_labels(tmp_path, name, bad_shape):
+    src, out = tmp_path / "fitted.zarr", tmp_path / "labels"
+    shape = (2, 5, 7)
+    _write_labels(out, shape)
+    before = {p: p.read_bytes() for p in out.iterdir()}
+    fitted = create_group(src)
+    shapes = dict(normal=(3, *shape), winding=shape, validity=shape, density=shape)
+    shapes[name] = bad_shape
+    for key, dims in shapes.items():
+        fitted.create_array(key, shape=dims, chunks=dims, dtype=np.float32)
+
+    with pytest.raises(ValueError, match=name):
+        labels.check_labels(src, out)
+    with pytest.raises(ValueError, match=name):
+        labels.convert(str(src), str(out))
+    assert {p: p.read_bytes() for p in out.iterdir()} == before
+
+
 @pytest.mark.parametrize("damage", ["depth", "dtype", "mixed", "truncated"])
 def test_invalid_direction_stack(tmp_path, damage):
     out = tmp_path / "labels"
