@@ -3,6 +3,8 @@ connected components on the foreground, store:
   - cc zarr: uint8 (0=bg, 1..N=components)
   - binary zarr: uint8 (0=bg+ignore, 1=fg)
 and render a slice-video with random per-component colours.
+Use separate local paths for the TIFF, both stores and the video. Existing
+outputs are replaced, so none may contain any of the other paths.
 
 Usage
 -----
@@ -19,8 +21,11 @@ from __future__ import annotations
 import argparse
 import struct
 import subprocess
+import sys
 import zlib
+from collections.abc import Iterator
 from pathlib import Path
+from unicodedata import normalize
 
 import numpy as np
 from vc_reader import images
@@ -121,7 +126,7 @@ def _encode_video(
         "-pix_fmt", "yuv420p",
         "-crf", "18",
         "-preset", "fast",
-        str(out_path),
+        str(out_path.absolute()),  # Treat local filenames literally, including "file:" prefixes.
     ]
     proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
     for frame in frames:
@@ -136,6 +141,50 @@ def _encode_video(
 # ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
+
+def _path_key(path: Path) -> tuple[int, int] | Path:
+    """Use file identity for existing paths, including hard links to the TIFF."""
+    path = path.resolve()
+    if path.exists():
+        info = path.stat()
+        return info.st_dev, info.st_ino
+    # Two planned outputs may alias before either exists on macOS.
+    if sys.platform == "darwin":
+        return Path(normalize("NFD", str(path).casefold()))
+    return path
+
+
+def _route(path: Path) -> Iterator[tuple[int, int] | Path]:
+    """Include every directory needed to reach path, even through chains of links."""
+    pending = [path.absolute()]
+    seen = set()
+    while pending:
+        part = pending.pop()
+        if part in seen:
+            continue
+        seen.add(part)
+        yield _path_key(part)
+        # Replacing a directory can remove an intermediate symlink even
+        # when the final resolved paths are separate.
+        if part.is_symlink():
+            pending.append(part.parent.resolve() / part.readlink())
+        if part != part.parent:
+            pending.append(part.parent)
+
+
+def _check_paths(*paths: Path | None) -> None:
+    """Both Zarr writers remove existing trees and ffmpeg overwrites files."""
+    checked = []
+    for path in paths:
+        if path is None:
+            continue
+        key = _path_key(path)
+        route = set(_route(path))
+        for other, other_key, other_route in checked:
+            if key in other_route or other_key in route:
+                raise ValueError(f"paths overlap: {path} and {other}")
+        checked.append((path, key, route))
+
 
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(
@@ -159,6 +208,9 @@ def main(argv: list[str] | None = None) -> int:
 
     input_path = Path(args.input)
     output_path = Path(args.output)
+    bin_path = Path(args.binary_zarr) if args.binary_zarr else None
+    video_path = Path(args.video) if args.video else None
+    _check_paths(input_path, output_path, bin_path, video_path)
 
     # -- read TIFF ----------------------------------------------------------
     print(f"[labels_to_cc] reading {input_path}", flush=True)
@@ -225,8 +277,7 @@ def main(argv: list[str] | None = None) -> int:
     print(f"[labels_to_cc] zarr written  shape={arr.shape}  chunks={arr.chunks}", flush=True)
 
     # -- binary zarr (for vc_gen_normalgrids) --------------------------------
-    if args.binary_zarr:
-        bin_path = Path(args.binary_zarr)
+    if bin_path is not None:
         print(f"[labels_to_cc] writing binary zarr to {bin_path}", flush=True)
         # vc_gen_normalgrids expects zarr Group with dataset "0" inside
         root = create_group(bin_path, overwrite=True)
@@ -235,8 +286,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"[labels_to_cc] binary zarr written  shape={ds.shape}  chunks={ds.chunks}", flush=True)
 
     # -- video --------------------------------------------------------------
-    if args.video:
-        video_path = Path(args.video)
+    if video_path is not None:
         axis_idx = {"z": 0, "y": 1, "x": 2}[args.axis]
         n_slices = labels_u8.shape[axis_idx]
         cmap = _random_cmap(min(n_final, 255))

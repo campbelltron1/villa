@@ -204,16 +204,74 @@ def test_fitted_labels_and_channel_statistics_read_vc_reader_stores(tmp_path, mo
     assert array.shape == (2, 16, 16, 16) and params["channels"] == ["cos", "grad_mag"]
 
 
-def test_label_tiff_to_cc_zarr(tmp_path, monkeypatch):
+@pytest.mark.parametrize(("cc", "binary", "video"), [
+    ("src/labels.tif", "binary", "movie.mp4"),
+    ("cc", "src", "movie.mp4"),
+    ("cc", "cc", "movie.mp4"),
+    ("new", "new/binary", "movie.mp4"),
+    ("cc", "cc/binary", "movie.mp4"),
+    ("cc/labels", "cc", "movie.mp4"),
+    ("cc", "binary", "cc/movie.mp4"),
+    ("cc", "binary", "binary/movie.mp4"),
+    ("cc", "binary", "alias.mp4"),
+    ("cc", "links", "movie.mp4"),
+])
+def test_label_tiff_rejects_overlap_before_any_write(tmp_path, monkeypatch, cc, binary, video):
     import labels_to_cc_zarr
     from vc_reader import images
 
+    monkeypatch.chdir(tmp_path)
+    Path("src").mkdir()
+    source = Path("src/labels.tif")
+    images.write_tiff(source, np.ones((4, 8, 8), dtype=np.uint8))
+    Path("alias.mp4").hardlink_to(source)
+    Path("links").mkdir()
+    Path("links/label").symlink_to("../src/labels.tif")
+    Path("input.tif").symlink_to("links/label")
+    Path("cc").mkdir()
+    Path("cc/keep").write_bytes(b"old result")
+    monkeypatch.setattr(labels_to_cc_zarr, "_encode_video", lambda *a, **kw: pytest.fail("encoded video"))
+
+    def snapshot():
+        return {p: p.read_bytes() if p.is_file() else None for p in Path(".").rglob("*")}
+
+    before = snapshot()
+    with pytest.raises(ValueError, match="overlap"):
+        labels_to_cc_zarr.main(["--input", "input.tif", "--output", cc, "--binary-zarr", binary,
+                                "--video", video, "--chunk-size", "8"])
+    assert snapshot() == before
+
+
+def test_label_video_uses_the_checked_local_filename(tmp_path, monkeypatch):
+    from unittest.mock import patch
+
+    import labels_to_cc_zarr
+
+    monkeypatch.chdir(tmp_path)
+    # Otherwise ffmpeg strips "file:" and could overwrite a different file.
+    with patch.object(labels_to_cc_zarr.subprocess, "Popen") as popen:
+        popen.return_value.returncode = 0
+        labels_to_cc_zarr._encode_video([np.zeros((2, 2, 3), dtype=np.uint8)], Path("file:movie.mp4"))
+    assert popen.call_args.args[0][-1] == str(Path("file:movie.mp4").absolute())
+
+
+@pytest.mark.parametrize("replace", [False, True])
+def test_label_tiff_to_cc_zarr(tmp_path, monkeypatch, replace):
+    import labels_to_cc_zarr
+    from vc_reader import images
+
+    if replace:
+        for name in ("cc.zarr", "binary.zarr"):
+            (tmp_path / name).mkdir()
+            (tmp_path / name / "stale").touch()
     labels = np.zeros((8, 16, 16), dtype=np.uint8)
     labels[2:6, 2:6, 2:6] = 1
     images.write_tiff(tmp_path / "labels.tif", labels)
     monkeypatch.setattr(sys, "argv", ["labels_to_cc", "--input", str(tmp_path / "labels.tif"), "--output", str(tmp_path / "cc.zarr"),
                                       "--binary-zarr", str(tmp_path / "binary.zarr"), "--chunk-size", "8"])
     labels_to_cc_zarr.main()
+    assert not (tmp_path / "cc.zarr" / "stale").exists()
+    assert not (tmp_path / "binary.zarr" / "stale").exists()
     cc = open_zarr(tmp_path / "cc.zarr")
     assert cc.attrs["n_components"] >= 1
     np.testing.assert_array_equal(open_group(tmp_path / "binary.zarr")["0"][...] != 0, cc[...] != 0)
