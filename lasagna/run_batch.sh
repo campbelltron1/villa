@@ -8,7 +8,9 @@
 #   ./run_batch.sh ./batch_output ../kaggle_dataset/labels/sample_*_surface.tif
 #
 # Sample names (basename without .tif and optional _surface) must be unique
-# within the batch. Each sample gets its own output directory:
+# within the batch. Before starting workers, the launcher creates the sample
+# directories and checks that they are distinct. A rejected batch can leave
+# empty sample directories. Each sample gets its own output directory:
 #   <output_root>/sample_00033/
 #     ├── winding.zarr
 #     ├── normals.zarr
@@ -34,7 +36,7 @@ OMP_THREADS=1          # threads per vc_ngrids/vc_gen_normalgrids call
 SRC="${SRC:-$(cd "$(dirname "$0")/.." && pwd)}"
 
 # --- Args ---------------------------------------------------------------------
-if [[ $# -lt 2 ]]; then
+if [[ $# -lt 2 || -z "$1" ]]; then
     echo "Usage: $0 <output_root> <input_tifs...>"
     echo "  e.g. $0 ./batch_output ../kaggle_dataset/labels/sample_*_surface.tif"
     exit 1
@@ -50,20 +52,46 @@ set_sample_label() {
 }
 
 # Validate the whole batch before any worker can write or skip a sample.
-# Bash 3.2 has no associative arrays. %q keeps each awk key on one line.
+labels=()
 for input_tif in "$@"; do
     set_sample_label "$input_tif"
     if [[ -z "$label" || "$label" == . || "$label" == .. ]]; then
         printf 'Invalid sample directory for %q\n' "$input_tif" >&2
         exit 1
     fi
-    printf '%q\n' "$label"
-done | LC_ALL=C awk -v os="$OSTYPE" '
-    # Also catch ASCII case aliases on the default macOS filesystem.
-    { key = (os ~ /^darwin/ ? tolower($0) : $0) }
-    seen[key]++ { print "Duplicate sample directory: " $0; failed = 1 }
-    END { exit failed }
-' >&2
+    labels+=("$label")
+done
+
+python3 -IS - "$OUTPUT_ROOT" "${labels[@]}" <<'PYTHON'
+import os
+import sys
+
+root, *labels = sys.argv[1:]
+
+# Catch repeated names before creating anything. Keep the macOS ASCII case check.
+names = set()
+for label in labels:
+    key = os.fsencode(label)
+    if sys.platform == "darwin":
+        key = key.lower()
+    if key in names:
+        sys.exit(f"Duplicate sample directory: {label!r}")
+    names.add(key)
+
+# Let the output filesystem resolve symlinks and Unicode spelling differences.
+destinations = {}
+for label in labels:
+    path = os.path.join(root, label)
+    try:
+        os.makedirs(path, exist_ok=True)
+        stat = os.stat(path)
+    except OSError as exc:
+        sys.exit(f"Cannot prepare sample directory: {exc}")
+    key = stat.st_dev, stat.st_ino
+    if key in destinations:
+        sys.exit(f"Duplicate sample directory: {label!r} and {destinations[key]!r}")
+    destinations[key] = label
+PYTHON
 
 # Ensure vc tools are on PATH
 export PATH="$PATH:${SRC}/volume-cartographer/build/bin/"
@@ -216,7 +244,6 @@ export -f run_sample set_sample_label
 export SRC OMP_NUM_THREADS
 
 # --- Run in parallel ----------------------------------------------------------
-mkdir -p -- "$OUTPUT_ROOT"
 printf '%s\0' "$@" | xargs -0 -n 1 -P "$MAX_JOBS" bash -c 'run_sample "$@"' _ "$OUTPUT_ROOT"
 
 echo "All done. Results in: $OUTPUT_ROOT"

@@ -40,6 +40,56 @@ def test_duplicate_output_stops_entire_batch(tmp_path, other):
     assert not out.exists()
 
 
+def test_symlink_alias_stops_entire_batch(tmp_path):
+    out = tmp_path / "batch output"
+    sample = out / "sample"
+    sample.mkdir(parents=True)
+    (out / "alias").symlink_to("sample", target_is_directory=True)
+    result = _batch(tmp_path, out, "first.tif", "sample_surface.tif", "alias.tif")
+    assert result.returncode != 0
+    assert "Duplicate" in result.stderr and "alias" in result.stderr
+    assert not (out / "first" / "logs").exists()
+    assert not list(sample.iterdir())
+
+
+def test_occupied_sample_path_stops_entire_batch(tmp_path):
+    out = tmp_path / "batch output"
+    out.mkdir()
+    (out / "sample").write_bytes(b"keep")
+    result = _batch(tmp_path, out, "first.tif", "sample.tif")
+    assert result.returncode != 0
+    assert "Cannot prepare sample directory" in result.stderr
+    assert not (out / "first" / "logs").exists()
+    assert (out / "sample").read_bytes() == b"keep"
+
+
+def test_single_symlink_output_still_works(tmp_path):
+    out = tmp_path / "batch output"
+    out.mkdir()
+    target = tmp_path / "existing sample"
+    target.mkdir()
+    (out / "alias").symlink_to(target, target_is_directory=True)
+    result = _batch(tmp_path, out, "alias.tif")
+    assert result.returncode != 0  # prep1 intentionally fails
+    assert (target / "logs" / "prep1.log").is_file()
+
+
+def test_unicode_sample_names_follow_output_filesystem(tmp_path):
+    out = tmp_path / "batch output"
+    composed, decomposed = "caf\u00e9", "cafe\u0301"
+    (tmp_path / composed).mkdir()
+    result = _batch(tmp_path, out, "first.tif", f"{composed}.tif", f"{decomposed}.tif")
+    assert result.returncode != 0
+    if (tmp_path / decomposed).exists():
+        assert "Duplicate" in result.stderr
+        assert not (out / "first" / "logs").exists()
+        assert not (out / composed / "logs").exists()
+    else:
+        assert not (out / composed).samefile(out / decomposed)
+        for name in ("first", composed, decomposed):
+            assert (out / name / "logs" / "prep1.log").is_file()
+
+
 @pytest.mark.parametrize("name", [".tif", "_surface.tif", "._surface.tif", ".._surface.tif", "dir/"])
 def test_invalid_sample_directory(tmp_path, name):
     out = tmp_path / "batch output"
