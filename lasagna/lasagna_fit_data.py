@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import json
+from collections.abc import Iterator
 from pathlib import Path
 
 import numpy as np
@@ -22,11 +23,19 @@ import fit_data
 import model as fit_model
 import opt_loss_dir
 import opt_loss_winding_volume
+from lasagna_volume import LasagnaVolume
 
 
 # ---------------------------------------------------------------------------
 # Normal visualization
 # ---------------------------------------------------------------------------
+
+_VIS_STEP = 32
+
+
+def _vis_names(z: int) -> tuple[str, str, str]:
+	return f"normals_z{z:04d}.jpg", f"validity_z{z:04d}.tif", f"density_z{z:04d}.tif"
+
 
 def _write_normal_vis_slices(
 	out: Path,
@@ -37,7 +46,7 @@ def _write_normal_vis_slices(
 	density: np.ndarray | None = None,
 	labels: np.ndarray | None = None,
 	ds: int = 4,
-	z_step: int = 32,
+	z_step: int = _VIS_STEP,
 	line_step: int = 4,
 	label_alpha: float = 0.3,
 ) -> None:
@@ -132,20 +141,18 @@ def _write_normal_vis_slices(
 				pt2 = (int(cx + dx), int(cy + dy))
 				cv2.line(img, pt1, pt2, (0, 0, 255), 1)
 
-		fname = f"normals_z{z:04d}.jpg"
+		fname, v_fname, d_fname = _vis_names(z)
 		cv2.imwrite(str(out / fname), img)
 		print(f"[fit_data] wrote {fname}", flush=True)
 
 		# Write validity TIF slice
 		if validity is not None:
 			v_slice = (validity[z].clip(0, 1) * 255).astype(np.uint8)
-			v_fname = f"validity_z{z:04d}.tif"
 			images.write_tiff(str(out / v_fname), v_slice)
 			print(f"[fit_data] wrote {v_fname}", flush=True)
 
 		# Write density TIF slice (float32)
 		if density is not None:
-			d_fname = f"density_z{z:04d}.tif"
 			images.write_tiff(str(out / d_fname), density[z].astype(np.float32))
 			print(f"[fit_data] wrote {d_fname}", flush=True)
 
@@ -635,6 +642,86 @@ def _write_fit_tifs(out: Path, normal: np.ndarray, winding: np.ndarray,
 		print(f"[fit_data] wrote {path}  shape={volume.shape}", flush=True)
 
 
+def _fit_inputs(input_path: str, model_path: str, labels_path: str | None) -> list[Path]:
+	vol = LasagnaVolume.load(input_path)
+	sources = [Path(input_path), Path(model_path)]
+	if labels_path is not None:
+		sources.append(Path(labels_path))
+	for ref in (vol.umbilicus_json, vol.init_shell_dir, vol.provenance_json):
+		if ref and "://" not in ref:
+			sources.append(vol.base_directory / ref)
+
+	# Also protect the local cache and marker used by resolve_streaming_zarr_source.
+	base = vol.path.parent
+	sources.extend((base / "lasagna-remote.json", base / ".lasagna-zarr-metadata"))
+	for name, group in vol.groups.items():
+		array = vol.zarr_abs_path(name)
+		sources.append(array)
+		if vol.version == 3:
+			# The streaming loader also probes paths relative to the volume's parent.
+			sources.append(base / group.zarr_path)
+		# The manifest can name just one level of a multiscale store.
+		for parent in array.resolve().parents:
+			if not any((parent / key).is_file() for key in (".zgroup", "zarr.json")):
+				break
+			sources.append(parent)
+	return sources
+
+
+_PathKey = tuple[int, int] | Path
+
+
+def _path_key(path: Path) -> _PathKey:
+	# Existing aliases (including hard links and case variants) share an inode.
+	try:
+		info = path.stat()
+	except FileNotFoundError:
+		# New outputs have no inode yet. Probe the spelling of an existing
+		# ancestor without creating files on a possibly case-insensitive volume.
+		resolved = path.resolve()
+		for parent in resolved.parents:
+			alternate = parent.name.swapcase()
+			if alternate != parent.name and parent.exists():
+				alias = parent.with_name(alternate)
+				if alias.exists() and parent.samefile(alias):
+					return Path(str(resolved).casefold())
+				break
+		return resolved
+	return info.st_dev, info.st_ino
+
+
+def _path_components(path: Path) -> Iterator[_PathKey]:
+	# An overwrite can also remove an intermediate symlink on the way to a source.
+	pending = [path.absolute(), path.resolve()]
+	seen = set()
+	while pending:
+		current = pending.pop()
+		for part in (current, *current.parents):
+			if part in seen:
+				break
+			seen.add(part)
+			yield _path_key(part)
+			if part.is_symlink():
+				pending.append(part.parent.resolve() / part.readlink())
+
+
+def _check_output_paths(sources: list[Path], outputs: list[Path]) -> None:
+	"""Check both containment directions, including between requested outputs."""
+	roots = {}
+	components = {}
+	for check, paths in ((False, sources), (True, outputs)):
+		for path in paths:
+			root = _path_key(path)
+			keys = list(_path_components(path))
+			if check:
+				other = components.get(root) or next((roots[k] for k in keys if k in roots), None)
+				if other is not None:
+					raise ValueError(f"output {path} overlaps {other}")
+			roots[root] = path
+			for key in keys:
+				components[key] = path
+
+
 def fit_data_to_model(
 	*,
 	model_path: str,
@@ -663,6 +750,14 @@ def fit_data_to_model(
 	normal_vis_dir: str | None = None,
 	labels_path: str | None = None,
 ) -> None:
+	sources = _fit_inputs(input_path, model_path, labels_path)
+	outputs = [Path(p) for p in (output_path, stats_json_path) if p is not None]
+	if tif_output_dir is not None:
+		outputs.extend(Path(tif_output_dir) / name for name in _TIF_NAMES)
+	if normal_vis_dir is not None:
+		outputs.extend(Path(normal_vis_dir) / name for name in _vis_names(0))
+	_check_output_paths(sources, outputs)
+
 	dev = torch.device(device_str)
 
 	# --- Load model (frozen) ---
@@ -677,6 +772,10 @@ def fit_data_to_model(
 	print(f"[fit_data] loading spatial metadata from {input_path}", flush=True)
 	data = fit_data.load_3d_streaming(path=input_path, device=dev)
 	Z, Y, X = data.size
+	if normal_vis_dir is not None and Z > _VIS_STEP:
+		# Only the streaming metadata tells us which additional slices will be written.
+		slices = [Path(normal_vis_dir) / name for z in range(_VIS_STEP, Z, _VIS_STEP) for name in _vis_names(z)]
+		_check_output_paths(sources + outputs, slices)
 	origin = data.origin_fullres
 	spacing = data.spacing
 	print(f"[fit_data] volume shape: Z={Z}, Y={Y}, X={X}", flush=True)
@@ -1205,7 +1304,7 @@ def main() -> None:
 		description="Fit dense 3D data volumes to a frozen lasagna model",
 		formatter_class=argparse.ArgumentDefaultsHelpFormatter)
 	parser.add_argument("--model", required=True, help="Path to model.pt checkpoint")
-	parser.add_argument("--input", required=True, help="Path to normals.zarr (for spatial metadata)")
+	parser.add_argument("--input", required=True, help="Input .lasagna.json manifest or compact volume (for spatial metadata)")
 	parser.add_argument("--output", default=None, help="Output zarr path")
 	parser.add_argument("--tif-output", default=None,
 						help="Output directory for normal, winding, validity and density TIFs")
