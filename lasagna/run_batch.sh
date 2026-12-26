@@ -9,8 +9,9 @@
 #
 # Sample names (basename without .tif and optional _surface) must be unique
 # within the batch. Before starting workers, the launcher creates the sample
-# directories and checks that they are distinct. A rejected batch can leave
-# empty sample directories. Each sample gets its own output directory:
+# directories and checks that they are distinct. Keep input TIFFs and links
+# used to reach them outside all sample directories. A rejected batch can
+# leave empty directories. Each sample gets its own output directory:
 #   <output_root>/sample_00033/
 #     ├── winding.zarr
 #     ├── normals.zarr
@@ -62,11 +63,19 @@ for input_tif in "$@"; do
     labels+=("$label")
 done
 
-python3 -IS - "$OUTPUT_ROOT" "${labels[@]}" <<'PYTHON'
+# Pass the original paths on fd 3 so the names and paths together cannot
+# exceed the argument size limit. Keep stdin for the Python script.
+printf '%s\0' "$@" | python3 -IS - "$OUTPUT_ROOT" "${labels[@]}" 3<&0 <<'PYTHON'
 import os
 import sys
+from pathlib import Path
+from stat import S_ISLNK
 
 root, *labels = sys.argv[1:]
+with os.fdopen(3, "rb") as stream:
+    inputs = stream.read().split(b"\0")
+if len(inputs) != len(labels) + 1 or inputs.pop() != b"":
+    sys.exit("Incomplete batch input list")
 
 # Catch repeated names before creating anything. Keep the macOS ASCII case check.
 names = set()
@@ -91,6 +100,36 @@ for label in labels:
     if key in destinations:
         sys.exit(f"Duplicate sample directory: {label!r} and {destinations[key]!r}")
     destinations[key] = label
+
+
+def check_input(source):
+    # Resuming a completed sample does not require its original TIFF.
+    try:
+        os.stat(source)
+    except FileNotFoundError:
+        return
+
+    # Resolving just the final path would miss a link inside a store that
+    # another worker replaces. Follow each link from its containing directory.
+    pending = list(reversed(Path(source).absolute().parts))
+    parent = Path()
+    while pending:
+        path = parent / pending.pop()
+        info = path.lstat()
+        if S_ISLNK(info.st_mode):
+            pending.extend(reversed(Path(os.readlink(path)).parts))
+            continue
+        label = destinations.get((info.st_dev, info.st_ino))
+        if label is not None:
+            sys.exit(f"Input {source!r} and sample directory {os.path.join(root, label)!r} overlap")
+        parent = path
+
+
+for source in map(os.fsdecode, inputs):
+    try:
+        check_input(source)
+    except OSError as exc:
+        sys.exit(f"Cannot check input {source!r}: {exc}")
 PYTHON
 
 # Ensure vc tools are on PATH

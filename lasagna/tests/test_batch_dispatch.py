@@ -116,3 +116,53 @@ def test_distinct_inputs_reach_their_own_workers_verbatim(tmp_path):
             os.fsencode(SCRIPT.parent / "labels_to_winding_volume.py"),
             b"--input", os.fsencode(path), b"--output", os.fsencode(sample / "winding.zarr"), b"",
         ]
+
+
+@pytest.mark.parametrize("route", [
+    "winding.zarr/two.tif", "winding_dbg.tif", "winding_skel_dbg.tif",
+    "via-store", "via-debug", "linked-sample",
+])
+def test_input_under_another_sample_stops_entire_batch(tmp_path, monkeypatch, route):
+    monkeypatch.chdir(tmp_path)
+    out = Path("batch")
+    sample = out / "one"
+    store = sample / "winding.zarr"
+    store.mkdir(parents=True)
+    first = Path("one_surface.tif")
+    first.write_bytes(b"first")
+    source = sample / route
+    if route == "linked-sample":
+        sample.rename("external")
+        sample.symlink_to("../external", target_is_directory=True)
+        source = Path("external/winding.zarr/two.tif")
+    elif route == "via-store":
+        # The final target survives, but overwriting the store breaks the route.
+        (store / "link").symlink_to("../../..", target_is_directory=True)
+        Path("alias").symlink_to(store / "link", target_is_directory=True)
+        source = Path("alias/two.tif")
+    elif route == "via-debug":
+        (sample / "winding_dbg.tif").symlink_to("../../original.tif")
+        source = Path("two.tif")
+        source.symlink_to(sample / "winding_dbg.tif")
+    source.write_bytes(b"second")
+
+    # The threatened input can precede the worker that would overwrite it.
+    result = _batch(tmp_path, out, source, first)
+    assert result.returncode != 0
+    assert "overlap" in result.stderr and str(source) in result.stderr
+    assert not (sample / "logs").exists()
+    assert not (out / source.stem / "logs").exists()
+    assert source.read_bytes() == b"second"
+
+
+def test_separate_linked_inputs_still_dispatch(tmp_path):
+    out = tmp_path / "batch"
+    label = tmp_path / "one.tif"
+    label.write_bytes(b"labels")
+    alias = tmp_path / "two.tif"
+    alias.symlink_to(label)
+    result = _batch(tmp_path, out, alias, label)
+    assert result.returncode != 0  # prep1 intentionally fails
+    for path in (label, alias):
+        log = out / path.stem / "logs" / "prep1.log"
+        assert log.read_bytes().split(b"\0")[2] == os.fsencode(path)
