@@ -11,7 +11,8 @@
 # within the batch. Before starting workers, the launcher creates the sample
 # directories and checks that no sample path passes through another sample,
 # even via symlinks. Keep input TIFFs and links used to reach them outside
-# all sample directories. A rejected batch can leave empty directories.
+# all sample directories. Logs written by this run must not link to any
+# input TIFF. A rejected batch can leave empty directories.
 # Each sample gets its own output directory:
 #   <output_root>/sample_00033/
 #     ├── winding.zarr
@@ -121,16 +122,46 @@ def check_route(source, own_label=None):
         parent = path
 
 
+def pending_logs(sample):
+    # Match run_sample's resume checks, including a broken validity link.
+    if os.path.lexists(sample / "unet_labels/validity.tif"):
+        return ()
+    if (sample / "fitted_tif/winding.tif").is_file():
+        return ("unet_labels",)
+    if (sample / "stats.json").is_file():
+        return ("fit_data", "unet_labels")
+    return ("prep1", "prep2", "fit", "analyze", "fit_data", "unet_labels")
+
+
 try:
     for label in labels:
         check_route(os.path.join(root, label), label)
+    input_files = {}
     for source in map(os.fsdecode, inputs):
         # Resuming a completed sample does not require its original TIFF.
         try:
-            os.stat(source)
+            info = os.stat(source)
         except FileNotFoundError:
             continue
         check_route(source)
+        input_files[info.st_dev, info.st_ino] = source
+
+    # Shell redirection truncates the file before the stage can check it.
+    # Compare against every input, including those of later workers.
+    for label in labels:
+        sample = Path(root) / label
+        if not os.path.lexists(sample / "logs"):
+            continue
+        for stage in pending_logs(sample):
+            log = sample / "logs" / f"{stage}.log"
+            try:
+                # Resolve links through e.g. work/.. even before mkdir -p.
+                info = os.stat(os.path.realpath(log))
+            except FileNotFoundError:
+                continue
+            source = input_files.get((info.st_dev, info.st_ino))
+            if source is not None:
+                sys.exit(f"Log {str(log)!r} would overwrite input {source!r}")
 except OSError as exc:
     sys.exit(f"Cannot check batch path: {exc}")
 PYTHON

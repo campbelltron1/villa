@@ -210,3 +210,94 @@ def test_separate_linked_inputs_still_dispatch(tmp_path):
     for path in (label, alias):
         log = out / path.stem / "logs" / "prep1.log"
         assert log.read_bytes().split(b"\0")[2] == os.fsencode(path)
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("stage, marker", [
+    ("prep1", None), ("prep2", None), ("fit", None), ("analyze", None),
+    ("fit_data", None), ("unet_labels", None),
+    ("fit_data", "stats.json"), ("unet_labels", "stats.json"),
+    ("unet_labels", "fitted_tif/winding.tif"),
+])
+def test_log_alias_stops_entire_batch(tmp_path, stage, marker, reverse):
+    out = tmp_path / "batch"
+    sample = out / "one"
+    first = tmp_path / "one_surface.tif"
+    second = tmp_path / "two.tif"
+    first.write_bytes(b"first")
+    second.write_bytes(b"second")
+    log = sample / "logs" / f"{stage}.log"
+    log.parent.mkdir(parents=True)
+    if marker:
+        (sample / marker).parent.mkdir(exist_ok=True)
+        (sample / marker).touch()
+    if reverse:
+        os.link(second, log)
+    else:
+        log.symlink_to(os.path.relpath(second, log.parent))
+
+    files = (second, first) if reverse else (first, second)
+    result = _batch(tmp_path, out, *files)
+    assert result.returncode != 0
+    assert str(log) in result.stderr and str(second) in result.stderr
+    assert not (sample / "work").exists()
+    assert not (out / "two" / "logs").exists()
+    assert second.read_bytes() == b"second"
+
+
+def test_log_link_through_new_work_dir_cannot_overwrite_own_input(tmp_path):
+    source = tmp_path / "one.tif"
+    source.write_bytes(b"original")
+    out = tmp_path / "batch"
+    log = out / "one/logs/prep1.log"
+    log.parent.mkdir(parents=True)
+    # The worker creates work/ before opening the log.
+    log.symlink_to("../work/../../../one.tif")
+    result = _batch(tmp_path, out, source)
+    assert result.returncode != 0
+    assert source.read_bytes() == b"original"
+    assert str(log) in result.stderr
+
+
+@pytest.mark.parametrize("marker, stage", [
+    ("stats.json", "fit_data"), ("fitted_tif/winding.tif", "unet_labels"),
+    ("unet_labels/validity.tif", None),
+])
+def test_resume_ignores_unused_log_links(tmp_path, marker, stage):
+    out = tmp_path / "batch"
+    sample = out / "one"
+    source = tmp_path / "one.tif"
+    source.write_bytes(b"original")
+    logs = sample / "logs"
+    logs.mkdir(parents=True)
+    (sample / marker).parent.mkdir(exist_ok=True)
+    if stage:
+        (sample / marker).touch()
+    else:
+        # Even a broken validity link goes through check-only, without logs.
+        (sample / marker).symlink_to("missing")
+    (logs / "prep1.log").symlink_to(source)
+    if stage:
+        (logs / f"{stage}.log").write_bytes(b"old diagnostic")
+    result = _batch(tmp_path, out, source)
+    assert result.returncode != 0  # worker stub fails
+    assert source.read_bytes() == b"original"
+    if stage:
+        assert b"--input" in (logs / f"{stage}.log").read_bytes()
+    else:
+        assert "--check-only" in result.stdout
+
+
+def test_existing_logs_can_be_reused_with_missing_input(tmp_path):
+    out = tmp_path / "batch"
+    log = out / "one/logs/prep1.log"
+    log.parent.mkdir(parents=True)
+    other = tmp_path / "diagnostic"
+    log.symlink_to(other)
+    source = tmp_path / "one.tif"
+    for _ in range(2):
+        other.write_bytes(b"old")
+        result = _batch(tmp_path, out, source)
+        assert result.returncode != 0  # prep1 intentionally fails
+        assert other.read_bytes().split(b"\0")[2] == os.fsencode(source)
+        source.write_bytes(b"retry")
