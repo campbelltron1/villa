@@ -276,6 +276,34 @@ def test_ambiguous_fit_stops_before_dispatch(tmp_path, damage):
     assert not (sample / "logs").exists()
 
 
+@pytest.mark.parametrize("damage", ["empty", "truncated", "array", "broken", "directory"])
+@pytest.mark.parametrize("fit", ["absent", "interrupted", "complete"])
+def test_invalid_analysis_stops_before_dispatch(tmp_path, damage, fit):
+    out = tmp_path / "batch"
+    sample = out / "one"
+    sample.mkdir(parents=True)
+    source = tmp_path / "one.tif"
+    source.write_bytes(b"input")
+    if fit == "complete":
+        _fit_outputs(sample)
+    elif fit == "interrupted":
+        (sample / "fitted.zarr").mkdir()
+
+    stats = sample / "stats.json"
+    if damage == "broken":
+        stats.symlink_to("missing")
+    elif damage == "directory":
+        stats.mkdir()
+    else:
+        stats.write_text({"empty": "", "truncated": '{"losses":', "array": "[]"}[damage])
+
+    result = _batch(tmp_path, out, "other.tif", source)
+    assert result.returncode != 0
+    assert str(stats) in result.stderr
+    assert not (out / "other/logs").exists()
+    assert not (sample / "logs").exists()
+
+
 def test_complete_fit_needs_no_original_input(tmp_path):
     out = tmp_path / "batch"
     sample = out / "one"
@@ -305,11 +333,11 @@ def test_log_alias_stops_entire_batch(tmp_path, stage, marker, reverse):
     if marker == "complete":
         _fit_outputs(sample)
     elif marker == "interrupted":
-        (sample / "stats.json").touch()
+        (sample / "stats.json").write_text("{}")
         (sample / "fitted_tif").mkdir()
         (sample / "fitted_tif/winding.tif").touch()
     elif marker:
-        (sample / marker).touch()
+        (sample / marker).write_text("{}")
     if reverse:
         os.link(second, log)
     else:
@@ -353,9 +381,10 @@ def test_resume_ignores_unused_log_links(tmp_path, marker, stage):
         _fit_outputs(sample)
         (logs / "fit_data.log").symlink_to(source)
     elif stage:
-        (sample / marker).touch()
+        (sample / marker).write_text("{}")
     else:
         (sample / marker).parent.mkdir()
+        (sample / "stats.json").write_text('{"losses":')
         # Even a broken validity link goes through check-only, without logs.
         (sample / marker).symlink_to("missing")
     (logs / "prep1.log").symlink_to(source)

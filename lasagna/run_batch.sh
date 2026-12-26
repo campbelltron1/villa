@@ -13,7 +13,8 @@
 # even via symlinks. Keep input TIFFs and links used to reach them outside
 # all sample directories. Logs written by this run must not link to any
 # input TIFF. A rejected batch can leave empty directories.
-# Without final labels, resume at label conversion only after fit_data wrote
+# Without final labels, any existing stats.json or fit_data_stats.json must
+# contain a JSON object. Resume at label conversion only after fit_data wrote
 # its stats and all four TIFFs. An interrupted export needs stats.json and
 # the original input to repeat step 5. Inspect conflicting outputs first.
 # Each sample gets its own output directory:
@@ -128,23 +129,31 @@ def check_route(source, own_label=None):
         parent = path
 
 
+def has_stats(path, stage):
+    if not os.path.lexists(path):
+        return False
+    try:
+        valid = path.is_file() and isinstance(json.loads(path.read_text()), dict)
+    except (ValueError, RecursionError):
+        valid = False
+    if not valid:
+        sys.exit(f"Invalid {stage} results at {path}. Inspect the export before retrying.")
+    return True
+
+
 def pending_logs(sample, source):
     # Match run_sample's resume checks, including a broken validity link.
     if os.path.lexists(sample / "unet_labels/validity.tif"):
         return ()
 
+    # Training filters fitted samples using the analysis stats when present.
+    analyzed = has_stats(sample / "stats.json", "analysis")
+
     # fit_data writes winding.tif second, then validity, density and finally
     # the stats. Never overwrite an apparently finished but inconsistent fit.
-    stats = sample / "fit_data_stats.json"
     store = sample / "fitted.zarr"
     tifs = sample / "fitted_tif"
-    if os.path.lexists(stats):
-        try:
-            valid = stats.is_file() and isinstance(json.loads(stats.read_bytes()), dict)
-        except ValueError:
-            valid = False
-        if not valid:
-            sys.exit(f"Invalid fit_data results at {stats}. Inspect the export before retrying.")
+    if has_stats(sample / "fit_data_stats.json", "fit_data"):
         if not store.is_dir():
             sys.exit(f"Missing fit_data store {store}. Inspect the export before retrying.")
         for name in ("normal", "winding", "validity", "density"):
@@ -153,7 +162,6 @@ def pending_logs(sample, source):
                 sys.exit(f"Missing or empty fit_data output {path}. Inspect the export before retrying.")
         return ("unet_labels",)
 
-    analyzed = (sample / "stats.json").is_file()
     if os.path.lexists(store) or os.path.lexists(tifs):
         if not analyzed or not os.path.isfile(source):
             sys.exit(f"Incomplete fit_data export in {sample}. Retrying step 5 requires "
