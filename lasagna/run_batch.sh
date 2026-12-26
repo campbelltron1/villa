@@ -7,7 +7,8 @@
 # Example:
 #   ./run_batch.sh ./batch_output ../kaggle_dataset/labels/sample_*_surface.tif
 #
-# Each sample gets its own output directory:
+# Sample names (basename without .tif and optional _surface) must be unique
+# within the batch. Each sample gets its own output directory:
 #   <output_root>/sample_00033/
 #     ├── winding.zarr
 #     ├── normals.zarr
@@ -40,27 +41,46 @@ if [[ $# -lt 2 ]]; then
 fi
 
 OUTPUT_ROOT="$1"; shift
-FILES=("$@")
+
+# Set the caller's label directly so even trailing newlines survive.
+set_sample_label() {
+    local base="${1##*/}"
+    base="${base%.tif}"
+    label="${base%_surface}"
+}
+
+# Validate the whole batch before any worker can write or skip a sample.
+# Bash 3.2 has no associative arrays. %q keeps each awk key on one line.
+for input_tif in "$@"; do
+    set_sample_label "$input_tif"
+    if [[ -z "$label" || "$label" == . || "$label" == .. ]]; then
+        printf 'Invalid sample directory for %q\n' "$input_tif" >&2
+        exit 1
+    fi
+    printf '%q\n' "$label"
+done | LC_ALL=C awk -v os="$OSTYPE" '
+    # Also catch ASCII case aliases on the default macOS filesystem.
+    { key = (os ~ /^darwin/ ? tolower($0) : $0) }
+    seen[key]++ { print "Duplicate sample directory: " $0; failed = 1 }
+    END { exit failed }
+' >&2
 
 # Ensure vc tools are on PATH
 export PATH="$PATH:${SRC}/volume-cartographer/build/bin/"
 export OMP_NUM_THREADS="$OMP_THREADS"
 
-echo "Found ${#FILES[@]} samples to process (max $MAX_JOBS parallel)."
+echo "Found $# samples to process (max $MAX_JOBS parallel)."
 
 # --- Per-sample pipeline function ---------------------------------------------
 run_sample() {
-    local input_tif="$1"
-    local output_root="$2"
-
-    # Extract sample id from filename: sample_00033_surface.tif -> sample_00033
-    local base
-    base="$(basename "$input_tif" .tif)"        # sample_00033_surface
-    local label="${base%_surface}"               # sample_00033
+    local output_root="$1"
+    local input_tif="$2"
+    local label
+    set_sample_label "$input_tif"
 
     local outdir="${output_root}/${label}"
     local logdir="${outdir}/logs"
-    mkdir -p "$logdir" "${outdir}/work"
+    mkdir -p -- "$logdir" "${outdir}/work"
 
     # Skip logic: three-tier
     local marker="${outdir}/unet_labels/validity.tif"
@@ -192,11 +212,11 @@ run_sample() {
 
     echo "[${label}] Done."
 }
-export -f run_sample
+export -f run_sample set_sample_label
 export SRC OMP_NUM_THREADS
 
 # --- Run in parallel ----------------------------------------------------------
-mkdir -p "$OUTPUT_ROOT"
-printf '%s\n' "${FILES[@]}" | xargs -P "$MAX_JOBS" -I{} bash -c 'run_sample "$@"' _ {} "$OUTPUT_ROOT"
+mkdir -p -- "$OUTPUT_ROOT"
+printf '%s\0' "$@" | xargs -0 -n 1 -P "$MAX_JOBS" bash -c 'run_sample "$@"' _ "$OUTPUT_ROOT"
 
 echo "All done. Results in: $OUTPUT_ROOT"
