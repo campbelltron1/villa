@@ -155,6 +155,16 @@ int main()
         fs::last_write_time(shared, version + std::chrono::seconds(1));
         require(names(cachedManifest(shared).get(), "Lave"), "a changed cache file is parsed again");
 
+        // An atomic replacement can preserve both length and modification time.
+        const auto previous = cachedManifest(shared);
+        const auto replacement = root / "replacement.json";
+        std::ofstream(replacement) << manifestNaming("Next");
+        fs::last_write_time(replacement, fs::last_write_time(shared));
+        fs::rename(replacement, shared);
+        const auto current = cachedManifest(shared);
+        require(names(current.get(), "Next"), "read the replacement even when size and mtime match");
+        require(names(previous.get(), "Lave") && current == cachedManifest(shared), "keep both snapshots stable");
+
         // When the source cannot be reached, the cached catalog it falls back to is on disk.
         server.reset();
         loaded = loadCatalog(url, {written, true, 3600, 5});

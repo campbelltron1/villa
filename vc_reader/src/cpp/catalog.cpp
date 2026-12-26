@@ -11,6 +11,9 @@
 #include <cstdint>
 #include <limits>
 #include <stdexcept>
+#ifndef _WIN32
+#include <sys/stat.h>
+#endif
 
 namespace vcr::catalog {
 namespace {
@@ -815,16 +818,39 @@ std::optional<OpenDataVolumeMetadata> OpenDataManifest::volumeMetadataAt(const s
 namespace {
 struct FileVersion {
     std::uintmax_t size = 0;
+#ifdef _WIN32
     std::filesystem::file_time_type mtime;
+#else
+    dev_t device{};
+    ino_t inode{};
+    std::int64_t seconds = 0, nanoseconds = 0;
+#endif
+    bool operator==(const FileVersion&) const = default;
 };
 std::optional<FileVersion> fileVersion(const std::filesystem::path& file)
 {
-    std::error_code error;
     FileVersion version;
+#ifdef _WIN32
+    std::error_code error;
     version.size = std::filesystem::file_size(file, error);
     if (error) return std::nullopt;
     version.mtime = std::filesystem::last_write_time(file, error);
     if (error) return std::nullopt;
+#else
+    // One stat captures the file identity and timestamp together, even across a rename.
+    struct stat st{};
+    if (::stat(file.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) return std::nullopt;
+    version.size = st.st_size;
+    version.device = st.st_dev;
+    version.inode = st.st_ino;
+#ifdef __APPLE__
+    const auto modified = st.st_mtimespec;
+#else
+    const auto modified = st.st_mtim;
+#endif
+    version.seconds = modified.tv_sec;
+    version.nanoseconds = modified.tv_nsec;
+#endif
     return version;
 }
 struct CachedManifest {
@@ -841,7 +867,7 @@ std::shared_ptr<const OpenDataManifest> cachedManifest(const std::filesystem::pa
     if (!version) return nullptr;
     std::lock_guard lock(cachedManifestsMutex);
     auto& entry = cachedManifests[cacheFile];
-    if (!entry.manifest || entry.version.size != version->size || entry.version.mtime != version->mtime) {
+    if (!entry.manifest || entry.version != *version) {
         try {
             entry.manifest = std::make_shared<const OpenDataManifest>(loadOpenDataManifestFile(cacheFile, std::string(kDefaultManifestUrl)));
         } catch (const std::exception&) {
