@@ -60,7 +60,7 @@ def _open_zarr_array(path: Path, array: str | None):
     arr = root[key]
     if isinstance(arr, ZarrGroup):
         raise ValueError(f"zarr entry {key!r} is not an array")
-    return arr, path / key
+    return arr, Path(arr.location)
 
 
 def _attrs_dict(obj) -> dict:
@@ -571,6 +571,43 @@ def _write_preview_layered_tifs(
     return written
 
 
+def _validate_mask_output(output: Path, source: Path, array: Path) -> None:
+    """ZarrWriter replaces the entire output directory, including any children."""
+    def contains(root: Path, path: Path) -> bool:
+        # samefile catches case aliases even when resolve() preserves the spelling.
+        path = path.resolve()
+        return any(p.exists() and root.samefile(p) for p in (path, *path.parents))
+
+    roots = {source.absolute(), array.absolute()}
+    if output.exists():
+        # Protect both the route through symlinks and the directories they lead to.
+        for path in roots:
+            if any(contains(output, p) for p in (path, *path.parents)):
+                raise ValueError(f"--zarr-output {output} would overwrite the input {source}")
+
+    if source == array:
+        # A direct array may be a pyramid level. A group marker alone isn't
+        # sufficient: writers also add one above standalone masks.
+        for path in {array.absolute(), array.resolve()}:
+            try:
+                with open_group(path.parent) as group:
+                    if group.multiscales or path.name in group.levels:
+                        roots.add(path.parent)
+            except FileNotFoundError:
+                pass
+
+    # Include the parent of a symlink being replaced and any directories mkdir
+    # would create on the way to a new output.
+    destinations = [output]
+    for parent in output.absolute().parents:
+        destinations.append(parent)
+        if parent.exists():
+            break
+    for root in sorted(roots):
+        if root.exists() and any(contains(root, p) for p in destinations):
+            raise ValueError(f"--zarr-output {output} is inside the input store {root}")
+
+
 def _write_mask_zarr(
     *,
     out_path: Path,
@@ -878,7 +915,8 @@ def add_create_args(parser: argparse.ArgumentParser) -> None:
         "--zarr-output",
         type=Path,
         default=None,
-        help="Optional plain single-scale zarr output for the uint8 mask volume (255=keep, 0=mask_out).",
+        help="Plain single-scale uint8 mask (255=keep, 0=mask_out). Replaces the output directory, "
+             "which must be separate from the input store.",
     )
     parser.add_argument(
         "--array",
@@ -980,6 +1018,8 @@ def run_create(args: argparse.Namespace) -> None:
 
     t0 = time.perf_counter()
     arr, array_path = _open_zarr_array(args.zarr_path, args.array)
+    if args.zarr_output is not None:
+        _validate_mask_output(args.zarr_output, args.zarr_path, array_path)
     if len(arr.shape) not in {3, 4}:
         raise ValueError(f"expected 3D ZYX or 4D CZYX zarr array, got shape={arr.shape}")
     if len(arr.shape) == 3:

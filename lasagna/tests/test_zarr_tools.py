@@ -217,3 +217,61 @@ def test_label_tiff_to_cc_zarr(tmp_path, monkeypatch):
     cc = open_zarr(tmp_path / "cc.zarr")
     assert cc.attrs["n_components"] >= 1
     np.testing.assert_array_equal(open_group(tmp_path / "binary.zarr")["0"][...] != 0, cc[...] != 0)
+
+
+def _create_threshold_mask(monkeypatch, source, output, *args):
+    monkeypatch.setattr(sys, "argv", [
+        "zarr_threshold_masks.py", "create", str(source), "--zarr-output", str(output),
+        "--device", "cpu", "--jpg-step-full", "0", "--initial-dilate", "0",
+        "--grow-iterations", "0", "--image-close-iterations", "0", "--close-iterations", "0",
+        "--empty-threshold", "80", *args,
+    ])
+    zarr_threshold_masks.main()
+
+
+def test_threshold_mask_rejects_input_overlap_before_reading(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    root = _pyramid(tmp_path / "data" / "volume", _volume())
+    alias = tmp_path / "alias"
+    alias.symlink_to(root, target_is_directory=True)
+    monkeypatch.setattr(zarr_threshold_masks, "_read_slab", lambda *a, **kw: pytest.fail("read the slab"))
+
+    for output in (root.parent, root, root / "1", root / "2", alias / "1", alias / "new" / "mask"):
+        with pytest.raises(ValueError, match="--zarr-output"):
+            _create_threshold_mask(monkeypatch, root, output, "--array", "1")
+
+    # Passing the level directly must protect the other levels too.
+    with pytest.raises(ValueError, match="--zarr-output"):
+        _create_threshold_mask(monkeypatch, root / "1", root / "0")
+
+    named = tmp_path / "named"
+    create_group(named, attrs={"multiscales": [{"datasets": [{"path": "full"}, {"path": "half"}]}]})
+    for key in ("full", "half"):
+        ZarrWriter.create(named / key, shape=(2, 2, 2), chunks=(1, 1, 1), dtype=np.uint8)
+    with pytest.raises(ValueError, match="--zarr-output"):
+        _create_threshold_mask(monkeypatch, named / "full", named / "half")
+
+    # The group can also point to an array outside its own directory.
+    level = tmp_path / "external"
+    (root / "1").rename(level)
+    (root / "1").symlink_to(level, target_is_directory=True)
+    with pytest.raises(ValueError, match="--zarr-output"):
+        _create_threshold_mask(monkeypatch, root, level, "--array", "/1")
+    assert not (alias / "new").exists()
+    assert not Path("empty_region_mask_vis").exists()
+
+
+@pytest.mark.parametrize("standalone", [False, True])
+def test_threshold_mask_can_replace_separate_output(tmp_path, monkeypatch, standalone):
+    monkeypatch.chdir(tmp_path)
+    data = _volume()
+    root = tmp_path / "volume"
+    if standalone:
+        ZarrWriter.create(root, shape=data.shape, chunks=(8, 8, 8), dtype=data.dtype)[:] = data
+    else:
+        _pyramid(root, data)
+    output = tmp_path / "volume-mask"
+    ZarrWriter.create(output, shape=(1, 1, 1), chunks=(1, 1, 1), dtype=np.uint8)
+    _create_threshold_mask(monkeypatch, root, root / ".." / output.name)
+    np.testing.assert_array_equal(open_zarr(output)[...], (data > 80).astype(np.uint8) * 255)
+    np.testing.assert_array_equal(open_zarr(root if standalone else root / "0")[...], data)
