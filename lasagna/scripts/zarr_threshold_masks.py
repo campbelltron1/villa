@@ -607,12 +607,25 @@ def _axis_power2_mapping(src_dim: int, dst_dim: int) -> tuple[str, int]:
         raise ValueError(f"invalid shape mapping src={src_dim} dst={dst_dim}")
     if src_dim == dst_dim:
         return "same", 1
+    coarse, fine = sorted((src_dim, dst_dim))
+    # Lasagna halves with ceiling division. For example, 5 -> 3 -> 2 has
+    # stride 4, even though floor division by 2 also gives 2.
+    floor_factor = None
     for k in range(1, 31):
         f = 1 << k
-        if src_dim < dst_dim and abs(src_dim * f - dst_dim) < f:
-            return "up", f
-        if src_dim > dst_dim and abs(dst_dim * f - src_dim) < f:
-            return "down", f
+        if (fine + f - 1) // f == coarse:
+            return ("up" if src_dim < dst_dim else "down"), f
+        if fine // f == coarse:
+            floor_factor = f
+        if fine // f < coarse:
+            break
+
+    # A floor-rounded target can still sample the finer mask. In reverse,
+    # the uncovered tail would be treated as zeros and erase grad_mag data.
+    if floor_factor is not None:
+        if src_dim > dst_dim:
+            return "down", floor_factor
+        raise ValueError(f"mask axis does not cover the full target: src={src_dim} dst={dst_dim}")
     raise ValueError(f"shape ratio is not a power-of-two zarr scale: src={src_dim} dst={dst_dim}")
 
 
@@ -1110,6 +1123,10 @@ def run_create(args: argparse.Namespace) -> None:
 
 
 def add_maskout_args(parser: argparse.ArgumentParser) -> None:
+    parser.epilog = (
+        "Mask scale is inferred from axis lengths, preferring Lasagna's rounding up at each pyramid level. "
+        "A coarser mask must cover the entire target."
+    )
     parser.add_argument("--lasagna-json", required=True, type=Path, help="Lasagna .lasagna.json manifest to update in place.")
     parser.add_argument("--mask-zarr", required=True, type=Path, help="3D uint8 mask zarr; 0 masks out, nonzero keeps.")
     parser.add_argument("--mask-array", default=None, help="Optional array key below --mask-zarr.")

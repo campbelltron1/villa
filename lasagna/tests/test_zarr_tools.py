@@ -11,7 +11,9 @@ from vc_reader.reader import ZarrWriter, create_group, open_group, open_zarr
 import convert_fit_zarr_to_vc3d_omezarr as convert
 import mix_channels
 import predict3d_holescan as holescan
-from omezarr_pyramid import _mean_pool2x_u8, _moment_pool2x_normals, build_normal_omezarr_pyramid, build_scalar_omezarr_pyramid
+from omezarr_pyramid import (
+    _mean_pool2x_u8, _moment_pool2x_normals, build_normal_omezarr_pyramid, build_scalar_omezarr_pyramid, shape_div2,
+)
 from scripts import rechunk_omezarr, zarr_threshold_masks
 
 
@@ -64,6 +66,56 @@ def test_zero_overrides_and_normal_pyramids_match_their_reductions(tmp_path):
     nx_down, ny_down = _moment_pool2x_normals(nx_data, ny_data)
     np.testing.assert_array_equal(open_zarr(nx / "1")[...], nx_down)
     np.testing.assert_array_equal(open_zarr(ny / "1")[...], ny_down)
+
+
+def test_threshold_mask_indices_follow_pyramid_levels():
+    # Repeated halving rounds up, including a final group shorter than the stride.
+    for size in range(1, 34):
+        for level in range(1, 7):
+            coarse = shape_div2((size, 1, 1), level)[0]
+            stride = 2**level
+            up, valid = zarr_threshold_masks._mapped_axis_indices(coarse, size, 0, size)
+            assert valid.all()
+            np.testing.assert_array_equal(up, np.arange(size) // stride)
+            down, valid = zarr_threshold_masks._mapped_axis_indices(size, coarse, 0, coarse)
+            assert valid.all()
+            np.testing.assert_array_equal(down, np.arange(0, size, stride))
+
+
+def test_threshold_mask_resamples_selected_channel_across_chunks(tmp_path):
+    # Z expands 2 -> 5 by 4, X shrinks 9 -> 2 by 8. The last sample matters on both axes.
+    mask = np.zeros((2, 2, 3, 9), dtype=np.uint8)
+    mask[1, 0, :, 0] = 255
+    mask[1, 1, :, 8] = 255
+    path = tmp_path / "mask"
+    ZarrWriter.create(path, shape=mask.shape, chunks=(1, 1, 3, 3), dtype=np.uint8)[:] = mask
+    grad = tmp_path / "grad"
+    data = _volume((5, 3, 2))
+    ZarrWriter.create(grad, shape=data.shape, chunks=(3, 3, 1), dtype=np.uint8)[:] = data
+    zarr_threshold_masks._apply_external_keep_mask(
+        grad_level_path=grad, mask=open_zarr(path), mask_channel=1, workers=2)
+    expected = data.copy()
+    expected[:4, :, 1] = 0
+    expected[4:, :, 0] = 0
+    np.testing.assert_array_equal(open_zarr(grad)[...], expected)
+
+
+def test_threshold_mask_requires_full_coverage(tmp_path):
+    # A floor-rounded 7 -> 3 target can sample 0, 2, 4. The reverse would erase plane 6.
+    idx, valid = zarr_threshold_masks._mapped_axis_indices(7, 3, 0, 3)
+    assert valid.all()
+    np.testing.assert_array_equal(idx, [0, 2, 4])
+    grad = tmp_path / "grad"
+    data = _volume((7, 3, 3))
+    ZarrWriter.create(grad, shape=data.shape, chunks=(3, 3, 3), dtype=np.uint8)[:] = data
+    path = tmp_path / "mask"
+    ZarrWriter.create(path, shape=(3, 3, 3), chunks=(3, 3, 3), dtype=np.uint8)[:] = 255
+    with pytest.raises(ValueError, match="cover"):
+        zarr_threshold_masks._apply_external_keep_mask(
+            grad_level_path=grad, mask=open_zarr(path), mask_channel=None, workers=1)
+    np.testing.assert_array_equal(open_zarr(grad)[...], data)
+    with pytest.raises(ValueError, match="power-of-two"):
+        zarr_threshold_masks._axis_power2_mapping(4, 12)
 
 
 def _run_rechunk(monkeypatch, *args):
