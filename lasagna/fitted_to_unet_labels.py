@@ -1,11 +1,11 @@
 """Convert fitted.zarr (normal, winding, validity, density) to UNet training labels.
 
-Produces multi-layer TIF files for each target channel at step resolution:
+Each TIF has one page per Z slice, with direction samples last:
   cos.tif       (Z, Y, X) float32  — cosine-encoded winding position
   grad_mag.tif  (Z, Y, X) float32  — sheet density
-  dir_z.tif     (Z, 2, Y, X) float32  — direction encoding in XY plane
-  dir_y.tif     (Z, 2, Y, X) float32  — direction encoding in XZ plane
-  dir_x.tif     (Z, 2, Y, X) float32  — direction encoding in YZ plane
+  dir_z.tif     (Z, Y, X, 2) float32  — direction encoding in XY plane
+  dir_y.tif     (Z, Y, X, 2) float32  — direction encoding in XZ plane
+  dir_x.tif     (Z, Y, X, 2) float32  — direction encoding in YZ plane
   validity.tif  (Z, Y, X) float32  — binary validity mask
 
 Usage:
@@ -61,39 +61,18 @@ def convert(input_path: str, output_dir: str) -> None:
     # grad_mag: sheet density (directly from fit-data)
     grad_mag_label = (density * validity).astype(np.float32)
 
-    # 3x2 direction encoding from 3D normal
-    # Z-slices (XY plane): gradient direction = (nx, ny)
-    dir0_z, dir1_z = _encode_dir(nx, ny)
-    # Y-slices (XZ plane): gradient direction = (nx, nz)
-    dir0_y, dir1_y = _encode_dir(nx, nz)
-    # X-slices (YZ plane): gradient direction = (ny, nz)
-    dir0_x, dir1_x = _encode_dir(ny, nz)
+    def write(name: str, data: np.ndarray) -> None:
+        # Without explicit pages, vc_reader treats scalar widths up to 4 as channels.
+        images.write_tiff(str(out / name), data, compression="lzw", pages=True)
+        print(f"[fitted_to_unet_labels] wrote {name} {data.shape}", flush=True)
 
-    # Write TIFs
-    images.write_tiff(str(out / "cos.tif"), cos_label, compression="lzw")
-    print(f"[fitted_to_unet_labels] wrote cos.tif {cos_label.shape}", flush=True)
-
-    images.write_tiff(str(out / "grad_mag.tif"), grad_mag_label, compression="lzw")
-    print(f"[fitted_to_unet_labels] wrote grad_mag.tif {grad_mag_label.shape}", flush=True)
-
-    # Dir TIFs: (2, Z, Y, X) -> (Z, 2, Y, X) for multi-page TIF
-    dir_z = np.stack([dir0_z, dir1_z], axis=0)  # (2, Z, Y, X)
-    dir_z_tif = dir_z.transpose(1, 0, 2, 3)     # (Z, 2, Y, X)
-    images.write_tiff(str(out / "dir_z.tif"), dir_z_tif, compression="lzw")
-    print(f"[fitted_to_unet_labels] wrote dir_z.tif {dir_z_tif.shape}", flush=True)
-
-    dir_y = np.stack([dir0_y, dir1_y], axis=0)
-    dir_y_tif = dir_y.transpose(1, 0, 2, 3)
-    images.write_tiff(str(out / "dir_y.tif"), dir_y_tif, compression="lzw")
-    print(f"[fitted_to_unet_labels] wrote dir_y.tif {dir_y_tif.shape}", flush=True)
-
-    dir_x = np.stack([dir0_x, dir1_x], axis=0)
-    dir_x_tif = dir_x.transpose(1, 0, 2, 3)
-    images.write_tiff(str(out / "dir_x.tif"), dir_x_tif, compression="lzw")
-    print(f"[fitted_to_unet_labels] wrote dir_x.tif {dir_x_tif.shape}", flush=True)
-
-    images.write_tiff(str(out / "validity.tif"), validity.astype(np.float32), compression="lzw")
-    print(f"[fitted_to_unet_labels] wrote validity.tif {validity.shape}", flush=True)
+    write("cos.tif", cos_label)
+    write("grad_mag.tif", grad_mag_label)
+    write("dir_z.tif", np.stack(_encode_dir(nx, ny), axis=-1))
+    write("dir_y.tif", np.stack(_encode_dir(nx, nz), axis=-1))
+    write("dir_x.tif", np.stack(_encode_dir(ny, nz), axis=-1))
+    # run_batch.sh uses this file as the completion marker.
+    write("validity.tif", validity.astype(np.float32))
 
     print(f"[fitted_to_unet_labels] done: {out}", flush=True)
 

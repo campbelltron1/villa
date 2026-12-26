@@ -185,16 +185,39 @@ def test_threshold_mask_is_written_and_applied(tmp_path):
     np.testing.assert_array_equal(missing, ~keep)
 
 
-def test_fitted_labels_and_channel_statistics_read_vc_reader_stores(tmp_path, monkeypatch, capsys):
+@pytest.mark.parametrize("depth,width", [(2, 7), (2, 3), (1, 4)])
+def test_fitted_labels_preserve_pages_and_channels(tmp_path, depth, width):
+    from vc_reader import images
+    import fitted_to_unet_labels as labels
+
+    field = np.arange(depth * 5 * width, dtype=np.float32).reshape(depth, 5, width)
+    nx, ny, nz = field, 1 - field, field + 2
+    winding, validity, density = field / 8, field % 2, field / 10
+    fitted = create_group(tmp_path / "fitted.zarr")
+    for name, data in (("normal", np.stack((nx, ny, nz))), ("winding", winding),
+                       ("validity", validity), ("density", density)):
+        fitted.create_array(name, shape=data.shape, chunks=data.shape, dtype=np.float32)[...] = data
+
+    out = tmp_path / "labels"
+    labels.convert(str(tmp_path / "fitted.zarr"), str(out))
+    expected = {
+        "cos": (0.5 + 0.5 * np.cos(2 * np.pi * winding)) * validity,
+        "grad_mag": density * validity,
+        "validity": validity,
+        "dir_z": np.stack(labels._encode_dir(nx, ny), axis=-1),
+        "dir_y": np.stack(labels._encode_dir(nx, nz), axis=-1),
+        "dir_x": np.stack(labels._encode_dir(ny, nz), axis=-1),
+    }
+    for name, stack in expected.items():
+        for z, plane in enumerate(stack):
+            page = images.read(out / f"{name}.tif", page=z)
+            assert page.dtype == np.float32
+            np.testing.assert_array_equal(page, plane)
+
+
+def test_channel_statistics_read_vc_reader_stores(tmp_path, monkeypatch, capsys):
     import analyze_zarr_channels
     import debug_normals_extract
-    import fitted_to_unet_labels
-
-    fitted = create_group(tmp_path / "fitted.zarr")
-    for name, shape in (("normal", (3, 4, 4, 4)), ("winding", (4, 4, 4)), ("validity", (4, 4, 4)), ("density", (4, 4, 4))):
-        fitted.create_array(name, shape=shape, chunks=shape, dtype=np.float32)[...] = 1.0
-    fitted_to_unet_labels.convert(str(tmp_path / "fitted.zarr"), str(tmp_path / "labels"))
-    assert list((tmp_path / "labels").iterdir())
 
     path = _czyx(tmp_path / "c.zarr", np.stack([_volume(seed=7), _volume(seed=8)]), ["cos", "grad_mag"])
     monkeypatch.setattr(sys, "argv", ["analyze", str(path)])
