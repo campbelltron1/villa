@@ -19,6 +19,7 @@ from pathlib import Path
 
 import numpy as np
 from dtypes import numpy_float_hi
+from label_paths import check_label_paths
 from vc_reader import images
 from vc_reader.reader import ZarrWriter
 from scipy.ndimage import distance_transform_edt, gaussian_filter, maximum_filter
@@ -94,7 +95,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--input", required=True,
                     help="Multi-layer label TIFF (ZYX): 0=bg, 1=pred, 2=ignore")
     p.add_argument("--output", required=True,
-                    help="Output winding volume zarr path (float32)")
+                    help="Output winding volume zarr path (float32). Also replaces "
+                         "<stem>_skel_dbg.tif and <stem>_dbg.tif beside the store.")
     p.add_argument("--step", type=int, default=4,
                     help="Downsample factor (default: 4)")
     p.add_argument("--connectivity", type=int, choices=[6, 26], default=6,
@@ -109,6 +111,9 @@ def main(argv: list[str] | None = None) -> int:
 
     input_path = Path(args.input)
     output_path = Path(args.output)
+    skel_dbg_path = output_path.parent / (output_path.stem + "_skel_dbg.tif")
+    dbg_path = output_path.parent / (output_path.stem + "_dbg.tif")
+    check_label_paths(input_path, output_path, skel_dbg_path, dbg_path)
     step = args.step
 
     # -- Read TIFF ----------------------------------------------------------
@@ -221,7 +226,6 @@ def main(argv: list[str] | None = None) -> int:
 
     # Save center XY skeleton slice for debug
     zc = shape[0] // 2
-    skel_dbg_path = output_path.parent / (output_path.stem + "_skel_dbg.tif")
     images.write_tiff(str(skel_dbg_path), skel_vol[zc, :, :].astype(np.float32))
     print(f"{TAG} skeleton debug slice: {skel_dbg_path} (z={zc})", flush=True)
 
@@ -422,7 +426,6 @@ def main(argv: list[str] | None = None) -> int:
     print(f"{TAG} winding volume: min={wv_min:.3f} max={wv_max:.3f}", flush=True)
 
     # -- Debug TIFF (center YZ plane) --------------------------------------
-    dbg_path = output_path.parent / (output_path.stem + "_dbg.tif")
     dbg_names = sorted(dbg)
     with images.TiffWriter(dbg_path, dbg[dbg_names[0]].shape, np.float32, pages=len(dbg_names)) as writer:
         for name in dbg_names:
