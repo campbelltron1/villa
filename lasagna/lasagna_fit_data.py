@@ -621,6 +621,20 @@ def _winding_smooth_loss(winding_field: torch.Tensor) -> torch.Tensor:
 # Main optimization
 # ---------------------------------------------------------------------------
 
+_TIF_NAMES = ("normal.tif", "winding.tif", "validity.tif", "density.tif")
+
+
+def _write_fit_tifs(out: Path, normal: np.ndarray, winding: np.ndarray,
+					validity: np.ndarray, density: np.ndarray) -> None:
+	out.mkdir(parents=True, exist_ok=True)
+	# vc_reader expects Z pages of YX or YXC. Even a narrow scalar volume is a stack.
+	volumes = (np.moveaxis(normal, 0, -1), winding, validity, density)
+	for name, volume in zip(_TIF_NAMES, volumes, strict=True):
+		path = out / name
+		images.write_tiff(str(path), volume.astype(np.float32, copy=False), compression="lzw", pages=True)
+		print(f"[fit_data] wrote {path}  shape={volume.shape}", flush=True)
+
+
 def fit_data_to_model(
 	*,
 	model_path: str,
@@ -1092,28 +1106,7 @@ def fit_data_to_model(
 
 	# --- Write output TIFs ---
 	if tif_output_dir is not None:
-		tif_dir = Path(tif_output_dir)
-		tif_dir.mkdir(parents=True, exist_ok=True)
-		# Normal: (3, Z, Y, X) -> (Z, 3, Y, X) multi-page, 3 channels per page
-		normal_tif = final_normal.astype(np.float32).transpose(1, 0, 2, 3)  # (Z, 3, Y, X)
-		normal_path = tif_dir / "normal.tif"
-		images.write_tiff(str(normal_path), normal_tif, compression="lzw")
-		print(f"[fit_data] wrote {normal_path}  shape={normal_tif.shape}", flush=True)
-		# Winding: (Z, Y, X) multi-page float32
-		winding_tif = final_winding.astype(np.float32)
-		winding_path = tif_dir / "winding.tif"
-		images.write_tiff(str(winding_path), winding_tif, compression="lzw")
-		print(f"[fit_data] wrote {winding_path}  shape={winding_tif.shape}", flush=True)
-		# Validity: (Z, Y, X) multi-page float32
-		validity_tif = final_validity.astype(np.float32)
-		validity_path = tif_dir / "validity.tif"
-		images.write_tiff(str(validity_path), validity_tif, compression="lzw")
-		print(f"[fit_data] wrote {validity_path}  shape={validity_tif.shape}", flush=True)
-		# Density: (Z, Y, X) multi-page float32
-		density_tif = final_density.astype(np.float32)
-		density_path = tif_dir / "density.tif"
-		images.write_tiff(str(density_path), density_tif, compression="lzw")
-		print(f"[fit_data] wrote {density_path}  shape={density_tif.shape}", flush=True)
+		_write_fit_tifs(Path(tif_output_dir), final_normal, final_winding, final_validity, final_density)
 
 	# --- Stats JSON ---
 	if stats_json_path is not None:
@@ -1215,7 +1208,7 @@ def main() -> None:
 	parser.add_argument("--input", required=True, help="Path to normals.zarr (for spatial metadata)")
 	parser.add_argument("--output", default=None, help="Output zarr path")
 	parser.add_argument("--tif-output", default=None,
-						help="Output directory for multi-layer TIFs (normal.tif + winding.tif)")
+						help="Output directory for normal, winding, validity and density TIFs")
 	parser.add_argument("--stats-json", default=None, help="Stats JSON output path")
 	parser.add_argument("--steps", type=int, default=1000, help="Optimization steps")
 	parser.add_argument("--lr", type=float, default=1e-6, help="Learning rate")
