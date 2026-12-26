@@ -376,6 +376,23 @@ class ReplaceWhenCompleteTest(unittest.TestCase):
 			self.assertEqual((out / "layout").read_text(), "cos,grad_mag,nx,ny,pred_dt")
 			self.assertEqual(sorted(p.name for p in out.parent.iterdir()), ["normals.zarr", "work"])
 
+	def test_recovery_cannot_delete_the_new_input(self) -> None:
+		import tempfile
+		import labels_to_lasagna_normals as conv
+		for state in ("writing", "swapping"):
+			with self.subTest(state=state), tempfile.TemporaryDirectory() as root:
+				out, part, prev = self._interrupted(root, state)
+				if state == "swapping":
+					self._volume(root, "new")
+				store = part if state == "writing" else prev
+				store.mkdir()
+				labels = store / "labels.tif"
+				labels.write_bytes(b"keep")
+				with self.assertRaisesRegex(ValueError, "overlap"):
+					conv.main(["--input", str(labels), "--work-dir", str(out.parent / "work"), "--output", str(out)])
+				self.assertEqual(labels.read_bytes(), b"keep")
+				self.assertTrue(conv._journal_path(out).exists())
+
 	def test_user_created_siblings_are_preserved(self) -> None:
 		"""The reviewer's case: a user's own normals.zarr.previous survives a failed and a successful run."""
 		import pathlib, tempfile
