@@ -122,6 +122,31 @@ def test_interrupted_overwrite_requires_new_export(tmp_path, monkeypatch, stop_a
     np.testing.assert_array_equal(images.read(out / "validity.tif", page=0), field[0])
 
 
+def test_interrupted_fit_cannot_overwrite_or_validate_labels(tmp_path):
+    src, out = tmp_path / "fitted.zarr", tmp_path / "labels"
+    shape = (2, 5, 7)
+    _write_labels(out, shape)
+    before = {p: p.read_bytes() for p in out.iterdir()}
+    fitted = create_group(src, attrs={"lasagna_fit_incomplete": True})
+    for name in ("normal", "winding", "validity", "density"):
+        dims = (3, *shape) if name == "normal" else shape
+        array = fitted.create_array(name, shape=dims, chunks=dims, dtype=np.float32)
+        if name != "density":
+            array[:] = np.ones(dims, dtype=np.float32)
+
+    with pytest.raises(ValueError, match="incomplete"):
+        labels.check_labels(src, out)
+    with pytest.raises(ValueError, match="incomplete"):
+        labels.convert(str(src), str(out))
+    assert {p: p.read_bytes() for p in out.iterdir()} == before
+
+    # An unmarked sparse fit can legitimately have an all-zero density field.
+    fitted.attrs.put({})
+    labels.convert(str(src), str(out))
+    labels.check_labels(src, out)
+    assert not images.read(out / "grad_mag.tif", page=0).any()
+
+
 def test_failed_input_read_preserves_complete_labels(tmp_path):
     src, out = tmp_path / "missing.zarr", tmp_path / "labels"
     _write_labels(out, (2, 5, 7))

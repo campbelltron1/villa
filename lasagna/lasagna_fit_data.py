@@ -1059,7 +1059,8 @@ def fit_data_to_model(
 	if output_path is not None:
 		print(f"[fit_data] writing zarr output to {output_path}", flush=True)
 		out_path = Path(output_path)
-		root = create_group(out_path, version=2, overwrite=True)
+		# A newly created array can return fill values before its chunks are written.
+		root = create_group(out_path, attrs={"lasagna_fit_incomplete": True}, version=2, overwrite=True)
 		ds_n = root.create_array(
 			"normal", shape=final_normal.shape,
 			chunks=(3, min(64, Z), min(64, Y), min(64, X)),
@@ -1084,9 +1085,12 @@ def fit_data_to_model(
 			dtype=np.float32, overwrite=True,
 		)
 		ds_d[:] = final_density.astype(np.float32)
-		root.attrs["origin_fullres"] = list(origin)
-		root.attrs["spacing"] = list(spacing)
-		root.attrs["size"] = [Z, Y, X]
+		# Replace the incomplete marker only after all four fields are written.
+		root.attrs.put({
+			"origin_fullres": list(origin),
+			"spacing": list(spacing),
+			"size": [Z, Y, X],
+		})
 		print(f"[fit_data] wrote normal {final_normal.shape}, winding {final_winding.shape}, "
 			  f"validity {final_validity.shape}, density {final_density.shape}", flush=True)
 

@@ -44,6 +44,8 @@ def _encode_dir(gx: np.ndarray, gy: np.ndarray) -> tuple[np.ndarray, np.ndarray]
 def _open_fit(input_path: str | Path, label_shape: tuple[int, int, int] | None = None) -> ZarrGroup:
     """Validate the grid from metadata before NumPy can broadcast mismatched fields."""
     root = open_group(input_path)
+    if root.attrs.get("lasagna_fit_incomplete"):
+        raise ValueError(f"{input_path}: incomplete fit, rerun lasagna_fit_data.py before exporting labels")
     shape = root.array("winding").shape
     if len(shape) != 3 or min(shape) < 1:
         raise ValueError(f"{input_path}: winding must be a nonempty ZYX volume, got {shape}")
