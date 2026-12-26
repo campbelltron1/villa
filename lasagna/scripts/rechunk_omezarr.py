@@ -11,6 +11,7 @@ import shutil
 import sys
 import time
 from pathlib import Path
+from unicodedata import normalize
 
 import numpy as np
 from vc_reader.reader import ZarrWriter, create_group, open_group, open_zarr
@@ -84,11 +85,66 @@ def _multiscales(source_attrs: dict, data_level: int, n_levels: int, name: str) 
 	}
 
 
+def _contains(root: Path, path: Path) -> bool:
+	"""Include missing children and aliases on case-insensitive filesystems."""
+	path = path.resolve()
+	if root.exists():
+		return any(p.exists() and root.samefile(p) for p in (path, *path.parents))
+	# Two planned outputs may not exist yet. On macOS allow for case and
+	# Unicode normalization aliases even before samefile is available.
+	root = root.resolve()
+	if sys.platform == "darwin":
+		root = Path(normalize("NFD", str(root).casefold()))
+		path = Path(normalize("NFD", str(path).casefold()))
+	return path.is_relative_to(root)
+
+
+def _overlaps(dst: Path, other: Path) -> bool:
+	# mkdir(parents=True) may also create directories before a "..".
+	for path in (dst, *dst.absolute().parents):
+		if _contains(other, path):
+			return True
+		if path.exists():
+			break
+
+	# Replacing dst must not remove a link used to reach the other store.
+	if not dst.exists():
+		return False
+	pending = [other.absolute()]
+	seen = set()
+	while pending:
+		path = pending.pop()
+		for part in (path, *path.parents):
+			if part in seen:
+				break
+			seen.add(part)
+			if _contains(dst, part):
+				return True
+			if part.is_symlink():
+				pending.append(part.parent / part.readlink())
+	return False
+
+
+def _check_outputs(sources: tuple[Path, ...], outputs: tuple[Path, ...], *, overwrite: bool) -> None:
+	"""Validate the whole pair before either destination can be removed or written."""
+	for dst in outputs:
+		if not overwrite and (dst.exists() or dst.is_symlink()):
+			raise FileExistsError(f"output already exists: {dst}")
+
+	for i, dst in enumerate(outputs):
+		for other in (*sources, *outputs[:i], *outputs[i + 1:]):
+			if _overlaps(dst, other):
+				raise ValueError(f"output {dst} would overlap store {other}")
+		if dst.is_symlink():
+			raise ValueError(f"cannot replace a symbolic link: {dst}")
+		if dst.exists() and not dst.is_dir():
+			raise NotADirectoryError(f"output is not a directory: {dst}")
+
+
 def create_omezarr_like(*, src_root: Path, dst_root: Path, data_level: int, n_levels: int,
 						chunk: tuple[int, int, int], name: str, overwrite: bool) -> None:
+	_check_outputs((src_root, src_root / str(data_level)), (dst_root,), overwrite=overwrite)
 	if dst_root.exists():
-		if not overwrite:
-			raise FileExistsError(f"output already exists: {dst_root}")
 		shutil.rmtree(dst_root)
 	dst_root.parent.mkdir(parents=True, exist_ok=True)
 	group = open_group(src_root)
@@ -138,6 +194,8 @@ def rechunk_scalar(*, src_root: Path, dst_root: Path, chunk, data_level: int, n_
 
 def rechunk_normal_pair(*, nx_src: Path, ny_src: Path, nx_dst: Path, ny_dst: Path, chunk, data_level: int,
 						n_levels: int | None, workers: int, cache_bytes: int, overwrite: bool) -> None:
+	sources = (nx_src, ny_src, nx_src / str(data_level), ny_src / str(data_level))
+	_check_outputs(sources, (nx_dst, ny_dst), overwrite=overwrite)
 	if n_levels is None:
 		n_levels = max(infer_n_levels(nx_src), infer_n_levels(ny_src))
 	if open_zarr(nx_src / str(data_level)).shape != open_zarr(ny_src / str(data_level)).shape:
@@ -148,17 +206,22 @@ def rechunk_normal_pair(*, nx_src: Path, ny_src: Path, nx_dst: Path, ny_dst: Pat
 	build_normal_omezarr_pyramid(nx_dst, ny_dst, data_level, n_levels, workers=workers, scan_existing_source_chunks=True)
 
 
+def _backup_path(target: Path) -> Path:
+	backup = target.with_name(f"{target.name}.bak-{os.getpid()}")
+	if backup.exists() or backup.is_symlink():
+		raise FileExistsError(f"backup path already exists: {backup}")
+	return backup
+
+
 def _temporary_sibling(root: Path) -> Path:
-	tmp = root.with_name(f"{root.name}.tmp-rechunk-{os.getpid()}")
-	if tmp.exists():
-		shutil.rmtree(tmp)
-	return tmp
+	if root.is_symlink():
+		raise ValueError(f"cannot replace a symbolic link: {root}")
+	_backup_path(root)  # Check both backups before swapping the first normal.
+	return root.with_name(f"{root.name}.tmp-rechunk-{os.getpid()}")
 
 
 def _swap_dir(tmp: Path, target: Path) -> None:
-	backup = target.with_name(f"{target.name}.bak-{os.getpid()}")
-	if backup.exists():
-		raise FileExistsError(f"backup path already exists: {backup}")
+	backup = _backup_path(target)
 	if not tmp.exists():
 		raise FileNotFoundError(f"temporary output does not exist: {tmp}")
 	target.rename(backup)
@@ -182,7 +245,7 @@ def main() -> None:
 	parser.add_argument("--zero-overrides", action="store_true", help="Use zero-overrides mean pooling for scalar data such as grad_mag.")
 	parser.add_argument("--normal-pair", type=Path, default=None, help="ny OME-Zarr path; input is treated as nx and scales are rebuilt as a pair.")
 	parser.add_argument("--normal-output", type=Path, default=None, help="Output ny OME-Zarr path for out-of-place paired normal processing.")
-	parser.add_argument("--overwrite", action="store_true", help="Allow replacing an existing out-of-place output path.")
+	parser.add_argument("--overwrite", action="store_true", help="Replace existing outputs. Outputs must be separate from inputs and each other.")
 	parser.add_argument("-j", "--workers", type=int, default=0, help="Worker threads. Default: CPU count.")
 	parser.add_argument("--cache-bytes", type=_cache_bytes, default=4 << 30, help="Memory budget for decoded source chunks while copying the data level.")
 	args = parser.parse_args()
@@ -202,6 +265,10 @@ def main() -> None:
 	data_level = int(args.data_level)
 	common = dict(chunk=args.chunk_size, data_level=data_level, n_levels=args.levels, workers=workers, cache_bytes=int(args.cache_bytes))
 
+	if args.in_place and args.normal_pair is not None:
+		if _overlaps(args.input, args.normal_pair) or _overlaps(args.normal_pair, args.input):
+			raise ValueError("in-place normal stores must not overlap")
+
 	if args.normal_pair is not None:
 		if args.rebuild_scales_only:
 			n_levels = args.levels or max(infer_n_levels(args.input), infer_n_levels(args.normal_pair))
@@ -209,7 +276,7 @@ def main() -> None:
 										 scan_existing_source_chunks=True)
 		elif args.in_place:
 			nx_tmp, ny_tmp = _temporary_sibling(args.input), _temporary_sibling(args.normal_pair)
-			rechunk_normal_pair(nx_src=args.input, ny_src=args.normal_pair, nx_dst=nx_tmp, ny_dst=ny_tmp, overwrite=True, **common)
+			rechunk_normal_pair(nx_src=args.input, ny_src=args.normal_pair, nx_dst=nx_tmp, ny_dst=ny_tmp, overwrite=False, **common)
 			_swap_dir(nx_tmp, args.input)
 			_swap_dir(ny_tmp, args.normal_pair)
 		else:
@@ -222,7 +289,7 @@ def main() -> None:
 									 force=True, zero_overrides=bool(args.zero_overrides), scan_existing_source_chunks=True)
 	elif args.in_place:
 		tmp = _temporary_sibling(args.input)
-		rechunk_scalar(src_root=args.input, dst_root=tmp, zero_overrides=bool(args.zero_overrides), overwrite=True, label=args.input.name, **common)
+		rechunk_scalar(src_root=args.input, dst_root=tmp, zero_overrides=bool(args.zero_overrides), overwrite=False, label=args.input.name, **common)
 		_swap_dir(tmp, args.input)
 	else:
 		rechunk_scalar(src_root=args.input, dst_root=args.output, zero_overrides=bool(args.zero_overrides), overwrite=bool(args.overwrite),

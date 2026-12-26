@@ -91,6 +91,68 @@ def test_rechunk_out_of_place_and_in_place(tmp_path, monkeypatch):
     assert not list(tmp_path.glob("*.bak-*")) and not list(tmp_path.glob("*.tmp-rechunk-*"))
 
 
+def test_rechunk_rejects_overlapping_stores_before_writing(tmp_path, monkeypatch):
+    nx = _pyramid(tmp_path / "data" / "nx", _volume(seed=1))
+    ny = _pyramid(nx.parent / "ny", _volume(seed=2))
+    alias = tmp_path / "alias"
+    alias.symlink_to(nx.parent, target_is_directory=True)
+    dst = tmp_path / "out"
+    existing = tmp_path / "existing"
+    existing.mkdir()
+    (existing / "link").symlink_to(nx, target_is_directory=True)
+    via = tmp_path / "via"
+    via.symlink_to(existing / "link", target_is_directory=True)
+
+    def unexpected_write(*args, **kwargs):
+        pytest.fail("started creating an output before checking all paths")
+
+    monkeypatch.setattr(rechunk_omezarr.shutil, "rmtree", unexpected_write)
+    monkeypatch.setattr(rechunk_omezarr, "create_group", unexpected_write)
+    for output in (nx, nx.parent, nx / "new" / "child", nx / "new" / ".." / ".." / "dst", alias / "nx"):
+        with pytest.raises(ValueError, match="overlap"):
+            _run_rechunk(monkeypatch, nx, output, "--overwrite")
+    with pytest.raises(ValueError, match="overlap"):
+        _run_rechunk(monkeypatch, via, existing, "--overwrite")
+    for x, y in ((ny, dst), (dst, nx), (dst, dst), (dst, dst / "child"), (dst / "child", dst)):
+        with pytest.raises(ValueError, match="overlap"):
+            _run_rechunk(monkeypatch, nx, x, "--normal-pair", ny, "--normal-output", y, "--overwrite")
+    with pytest.raises(FileExistsError):
+        _run_rechunk(monkeypatch, nx, dst, "--normal-pair", ny, "--normal-output", existing)
+    if (tmp_path / "DATA").exists():
+        with pytest.raises(ValueError, match="overlap"):
+            _run_rechunk(monkeypatch, nx, dst, "--normal-pair", ny, "--normal-output", tmp_path / "OUT", "--overwrite")
+    for flags in ([], ["--rebuild-scales-only"]):
+        with pytest.raises(ValueError, match="overlap"):
+            _run_rechunk(monkeypatch, nx, "--normal-pair", alias / "nx", "--in-place", *flags)
+
+
+@pytest.mark.parametrize("suffix", ["tmp-rechunk", "bak"])
+def test_rechunk_preserves_existing_in_place_siblings(tmp_path, monkeypatch, suffix):
+    nx, ny = _pyramid(tmp_path / "nx", _volume()), _pyramid(tmp_path / "ny", _volume(seed=1))
+    sibling = ny.with_name(f"{ny.name}.{suffix}-{rechunk_omezarr.os.getpid()}")
+    sibling.mkdir()
+    marker = sibling / "keep"
+    marker.write_bytes(b"unrelated")
+    with pytest.raises(FileExistsError):
+        _run_rechunk(monkeypatch, nx, "--normal-pair", ny, "--in-place", "-c", "4", "-j", "1")
+    assert marker.read_bytes() == b"unrelated"
+    assert open_zarr(nx / "0").chunks == (8, 8, 8)
+    assert set(tmp_path.iterdir()) == {nx, ny, sibling}
+
+
+def test_rechunk_normal_pair_overwrite_and_in_place(tmp_path, monkeypatch):
+    x, y = _volume(seed=1), _volume(seed=2)
+    nx, ny = _pyramid(tmp_path / "nx", x), _pyramid(tmp_path / "ny", y)
+    ox, oy = tmp_path / "out-x", tmp_path / "out-y"
+    ox.mkdir()
+    oy.mkdir()
+    _run_rechunk(monkeypatch, nx, ox, "--normal-pair", ny, "--normal-output", oy, "--overwrite", "-j", "1")
+    _run_rechunk(monkeypatch, ox, "--normal-pair", oy, "--in-place", "-c", "4", "-j", "1")
+    for dst, data in ((ox, x), (oy, y)):
+        assert open_zarr(dst / "0").chunks == (4, 4, 4)
+        np.testing.assert_array_equal(open_zarr(dst / "0")[...], data)
+
+
 def test_rechunk_does_not_store_missing_source_chunks(tmp_path, monkeypatch):
     src = _pyramid(tmp_path / "s.zarr", np.zeros((16, 16, 16), np.uint8))
     ZarrWriter.open(src / "0")[0:8, 0:8, 0:8] = 9
