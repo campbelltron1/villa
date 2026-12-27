@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <mutex>
 #include <tuple>
 
@@ -899,7 +900,7 @@ ResolutionCandidate ResolutionCandidate::verifiedAgainst(const OpenedGrid& grid)
         for (int i = 0; i < 3; ++i) {
             const auto size = static_cast<std::int64_t>((*record->shapeZYX)[i]);
             const std::int64_t factor = std::int64_t(1) << level;
-            if (grid.shapeZYX[i] != (size + factor - 1) / factor)
+            if (grid.shapeZYX[i] != size / factor + (size % factor != 0))
                 bad("storage shape contradicts catalog shape at level " + std::to_string(level));
         }
     }
@@ -911,7 +912,8 @@ ResolutionCandidate ResolutionCandidate::verifiedAgainst(const OpenedGrid& grid)
     return out;
 }
 
-Collection<ResolutionCandidate> atResolution(const Collection<Volume>& volumes, double um, double relTol)
+Collection<ResolutionCandidate> atResolution(const Collection<Volume>& volumes, double um, double relTol,
+                                             const std::map<std::string, int>& levelCounts)
 {
     if (!std::isfinite(um) || um <= 0 || !std::isfinite(relTol) || relTol < 0)
         bad("resolution must be positive and tolerance nonnegative, both finite");
@@ -920,10 +922,18 @@ Collection<ResolutionCandidate> atResolution(const Collection<Volume>& volumes, 
         const auto pixelSize = volume.pixelSizeUm();
         if (!pixelSize) continue;
         for (const auto& asset : volume.volumeImages().visible()) {
-            const int count = asset.source().storage.pyramid ? kPyramidLevels : 1;
+            const auto& source = asset.source();
+            int count = 1;
+            if (source.storage.pyramid) {
+                const auto found = levelCounts.find(source.id);
+                count = found == levelCounts.end() ? kPyramidLevels : found->second;
+                // verifiedAgainst uses a signed 64-bit reduction factor of 2^level.
+                if (count < 1 || count > std::numeric_limits<std::int64_t>::digits)
+                    bad("pyramid level count must be between 1 and 63");
+            }
             for (int level = 0; level < count; ++level) {
                 const double estimate = *pixelSize * std::ldexp(1.0, level);
-                if (isclose(estimate, um, relTol)) matches.push_back({volume, asset.source(), level, estimate});
+                if (isclose(estimate, um, relTol)) matches.push_back({volume, source, level, estimate});
             }
         }
     }

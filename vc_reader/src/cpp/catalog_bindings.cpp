@@ -1,5 +1,6 @@
 #include <cmath>
 #include <nanobind/nanobind.h>
+#include <nanobind/stl/map.h>
 #include <nanobind/stl/string.h>
 #include <nanobind/stl/vector.h>
 #include <nanobind/stl/array.h>
@@ -571,8 +572,8 @@ NB_MODULE(_catalog, m) {
     bindCollection<VolumeMapping>(m, "VolumeMappingCollection");
     bindCollection<ResolutionCandidate>(m, "ResolutionCollection");
     scrolls.def_prop_ro("volumes", &volumesOf, "Aggregated; retains each owning scroll even when volume IDs coincide.");
-    volumes.def("at_resolution", [](const Collection<Volume>& c, double um, double relTol) { return atResolution(c, um, relTol); },
-                nb::arg("um"), nb::kw_only(), nb::arg("rel_tol") = kDefaultResolutionRelTol);
+    volumes.def("at_resolution", &atResolution, nb::arg("um"), nb::kw_only(),
+                nb::arg("rel_tol") = kDefaultResolutionRelTol, nb::arg("level_counts") = nb::dict());
     assets.def("ink", [](const Collection<Asset>& c, nb::kwargs kwargs) {
             nb::dict criteria = nb::steal<nb::dict>(PyDict_Copy(kwargs.ptr()));
             const auto description = nb::cast<std::string>(nb::repr(kwargs));

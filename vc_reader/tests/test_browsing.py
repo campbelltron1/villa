@@ -145,6 +145,22 @@ class BrowsingTests(unittest.TestCase):
         self.assertEqual(volumes['only'].source.artifact_kind, 'ome-zarr-vcd3d')
         self.assertEqual([(m.volume.id, m.level) for m in volumes.at_resolution(16)], [('both', 1), ('only', 1)])
 
+    def test_resolution_uses_known_counts_only_for_the_selected_source(self):
+        volumes = catalog().scrolls.volumes
+        a, b = volumes['a'].source.id, volumes['b'].source.id
+        counts = {a: 8, b: 5}
+        with patch('urllib.request.urlopen', side_effect=AssertionError('network request')):
+            # 256 is level 6 for a and level 5 for b. Only c has an unknown count.
+            matches = volumes.at_resolution(256, rel_tol=.02, level_counts=counts)
+            self.assertEqual([(m.volume.id, m.level) for m in matches], [('a', 6), ('c', 5)])
+            self.assertFalse(any(m.verified for m in matches))
+            self.assertEqual(volumes.at_resolution(512, level_counts=counts).get().level, 7)
+            self.assertEqual(len(volumes.at_resolution(1024, level_counts=counts)), 0)
+            self.assertEqual(volumes.at_resolution(256).get().volume.id, 'b')
+        for count in (0, -1, 64):
+            with self.assertRaisesRegex(ValueError, 'level count'):
+                volumes.at_resolution(4, level_counts={a: count})
+
     def test_resolution_all_matches_stable_and_metadata_only(self):
         c = catalog()
         with patch('urllib.request.urlopen', side_effect=AssertionError('network request')):

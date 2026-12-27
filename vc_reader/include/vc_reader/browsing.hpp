@@ -306,9 +306,11 @@ struct ResolutionCandidate {
 };
 
 // The images of these volumes at a voxel spacing, full-resolution or at a pyramid
-// level, closest first. Levels are estimated until a candidate is verified.
-[[nodiscard]] Collection<ResolutionCandidate> atResolution(const Collection<Volume>& volumes, double um,
-                                                           double relTol = kDefaultResolutionRelTol);
+// level, closest first. Known pyramid counts by source ID override the six-level
+// estimate. This does no storage I/O and leaves candidates unverified.
+[[nodiscard]] Collection<ResolutionCandidate> atResolution(
+    const Collection<Volume>& volumes, double um, double relTol = kDefaultResolutionRelTol,
+    const std::map<std::string, int>& levelCounts = {});
 // The volumes of these scrolls.
 [[nodiscard]] Collection<Volume> volumesOf(const Collection<ScrollSource>& scrolls);
 // The assets a Zarr or ink filter would pick, by format and kind.

@@ -123,6 +123,22 @@ levels, contradictory spacing, and contradictory shapes fail explicitly.
 Neither method resamples CT. `volume.level(n).open()` selects a stored level
 explicitly, using its actual storage transform for aligned sampling.
 
+Discovery assumes six levels for pyramids unless you supply counts from
+metadata you already have. For a pyramid with twofold reductions, pass
+the number of datasets in its OME multiscale, including level zero.
+
+```python
+volumes = catalog.samples["PHerc0257"].volumes
+volume = volumes["20261223202814"]
+counts = {volume.source.id: len(multiscale["datasets"])}
+matches = volumes.at_resolution(9.362 * 64, level_counts=counts)
+```
+
+Use the source ID from the same catalog. Two encodings of one volume can
+have different counts. Counts from 1 through 63 apply only to the named
+pyramids. Other sources keep their defaults. The search reads no storage
+and still estimates spacing, so resolve the match before relying on its grid.
+
 ## Flattened paired reads
 
 ```python

@@ -72,7 +72,7 @@ entry points, so also search `include/vc_reader/` before concluding something is
 | --- | --- | --- | --- |
 | Load or cache the Open Data manifest; parse samples, scans, volumes, segments, artifacts, surfaces | `catalog.hpp`: `catalog::loadCatalog`, `OpenDataManifest`, `OpenDataSample`, `OpenDataSegment`, `OpenDataArtifact` | `catalog.cpp`, `catalog_io.cpp` | `load`, `Catalog` |
 | Sample name aliases, public URL rewriting, cache-safe ids | `catalog.hpp`: `catalog::sampleNameKey`, `communityAliases`, `resolveOpenDataUrl`, `openDataS3Url`, `safePathComponent` | `catalog.cpp` | `to_https`, `to_s3` |
-| Browse scrolls, volumes, segments and labels; query by resolution | `browsing.hpp`: `catalog::Catalog`, `ScrollSource`, `Collection`, `Volume`, `Segment`, `Asset`, `atResolution` | `browsing.cpp`, `sources/resolution.cpp` | `ScrollSource`, `Collection`, `Volume`, `Segment`, `Asset` |
+| Browse scrolls, volumes, segments and labels; query by resolution with optional pyramid level counts | `browsing.hpp`: `catalog::Catalog`, `ScrollSource`, `Collection`, `Volume`, `Segment`, `Asset`, `atResolution` | `browsing.cpp`, `sources/resolution.cpp` | `ScrollSource`, `Collection`, `Volume`, `Segment`, `Asset` |
 | Volume-to-volume registration routes | `registrations.hpp`: `catalog::RegistrationGraph`, `resolveVolumeTransform` | `registrations.cpp` | `ScrollSource`, `VolumeMapping` |
 | Affines: compose, invert, map normals, read `transform.json`, block-reduced level placement | `affine.hpp`: `catalog::Affine` | header only | `Affine` |
 | Immutable source, storage, encoding and registration descriptors | `sources.hpp`: `sources::Source`, `Storage`, `Encoding`, `Surface`, `SurfaceRegistration`, `VolumeRegistration` | `sources.cpp` | `sources.py` |
