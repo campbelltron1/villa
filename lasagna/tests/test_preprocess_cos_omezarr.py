@@ -2388,20 +2388,31 @@ class PreprocessCosOmezarrTests(unittest.TestCase):
 
 			writer = mock.Mock(exitcode=0)
 			writer.join.side_effect = drain
-			preprocess_wrapper._finish_edt_writers(writes, [writer])
+			with mock.patch("multiprocessing.connection.wait", return_value=[writer.sentinel]):
+				preprocess_wrapper._finish_edt_writers(writes, [writer])
 			self.assertEqual([free.get_nowait(), free.get_nowait()], [0, 1])
 			result = open_zarr(path)[:]
 			np.testing.assert_array_equal(result[:, :, :2], 80)
 			np.testing.assert_array_equal(result[:, :, 2:], 81)
 
-	def test_pred_dt_joins_all_writers_before_reporting_failure(self):
+	def test_pred_dt_waits_for_every_successful_writer(self):
 		writes = mock.Mock()
-		writers = [mock.Mock(pid=123, exitcode=23), mock.Mock(exitcode=0)]
-		with self.assertRaisesRegex(RuntimeError, "pred_dt writer 123 exited with code 23"):
-			preprocess_wrapper._finish_edt_writers(writes, writers)
+		first, second = mock.Mock(exitcode=0), mock.Mock(exitcode=0)
+		with mock.patch("multiprocessing.connection.wait", side_effect=[[second.sentinel], [first.sentinel]]):
+			preprocess_wrapper._finish_edt_writers(writes, [first, second])
 		self.assertEqual(writes.put.call_args_list, [mock.call(None), mock.call(None)])
-		for writer in writers:
-			writer.join.assert_called_once_with()
+		first.join.assert_called_once_with()
+		second.join.assert_called_once_with()
+
+	def test_pred_dt_reports_writer_exit_before_joining_a_blocked_peer(self):
+		# A writer can die holding the queue lock while an earlier peer waits in get().
+		blocked = mock.Mock(exitcode=None)
+		blocked.join.side_effect = AssertionError("joined a blocked writer")
+		failed = mock.Mock(pid=123, exitcode=23)
+		with mock.patch("multiprocessing.connection.wait", return_value=[failed.sentinel]):
+			with self.assertRaisesRegex(RuntimeError, "pred_dt writer 123 exited with code 23"):
+				preprocess_wrapper._finish_edt_writers(mock.Mock(), [blocked, failed])
+		failed.join.assert_called_once_with()
 
 	def test_predict3d_later_pred_dt_run_readds_manifest_group_and_reuses_output(self):
 		with tempfile.TemporaryDirectory() as td:

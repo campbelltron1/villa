@@ -777,16 +777,26 @@ def _next_edt_chunk(ready_q, readers, writers):
 					raise RuntimeError("pred_dt readers exited before all chunks were ready") from None
 
 
+def _join_edt_workers(workers, role):
+	# A worker can die holding a lock that an earlier peer needs to exit.
+	# Wait for any exit so the slab can terminate blocked peers on failure.
+	from multiprocessing.connection import wait
+
+	pending = {worker.sentinel: worker for worker in workers}
+	while pending:
+		for sentinel in wait(pending):
+			worker = pending.pop(sentinel)
+			worker.join()
+			if worker.exitcode != 0:
+				raise RuntimeError(f"pred_dt {role} {worker.pid} exited with code {worker.exitcode}")
+
+
 def _finish_edt_writers(write_q, writers):
 	# Only the parent produces writes. Its sentinels follow the last batch
 	# in FIFO order, even if a writer hasn't started reading yet.
 	for _ in writers:
 		write_q.put(None)
-	for writer in writers:
-		writer.join()
-	for writer in writers:
-		if writer.exitcode != 0:
-			raise RuntimeError(f"pred_dt writer {writer.pid} exited with code {writer.exitcode}")
+	_join_edt_workers(writers, "writer")
 
 
 def _compute_pred_dt_slab(
@@ -972,10 +982,7 @@ def _compute_pred_dt_slab(
 		_dispatch_edt_batches(ready_q, write_q, readers, writers, shm_in_names, shm_out_names,
 							  shm_shapes, n_chunks, edt_chunk, progress, t0)
 		_finish_edt_writers(write_q, writers)
-		for reader in readers:
-			reader.join()
-			if reader.exitcode != 0:
-				raise RuntimeError(f"pred_dt reader {reader.pid} exited with code {reader.exitcode}")
+		_join_edt_workers(readers, "reader")
 	except BaseException:
 		# On failure a peer may be blocked indefinitely waiting for a slot.
 		for worker in readers + writers:
