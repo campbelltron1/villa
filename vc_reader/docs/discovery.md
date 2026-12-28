@@ -102,6 +102,31 @@ any particular crop. Source ownership stays separate from mapped destinations.
 See [surface sampling](surface-sampling.md) for projecting annotations into
 a destination volume.
 
+## Find a prediction on a superseded volume
+
+A prediction can remain available after its source volume is superseded.
+On PHerc0139, volume `20260930100252` replaced `20260102150214`. To find
+the original surface prediction, look on the older volume.
+
+```python
+scroll = catalog.samples['PHerc0139']
+original = scroll.on_volume('20260102150214')
+prediction = original.representations.get(artifact_kind='surface-prediction-zarr')
+mappings = prediction.mappable_volumes
+replacement = mappings['20260930100252']
+print(replacement.required_operations)  # ('volume_transform',)
+print(mappings[prediction.volume.id].required_operations)  # ()
+```
+
+Iteration and `prediction.summary()['mappable_volumes']` omit superseded
+destinations. Direct lookup still finds the source. To list both current
+and historical destinations, iterate `mappings.filter(include_superseded=True)`.
+
+The reader treats a volume’s `superseded_by` link as an identity transform
+in level-0 coordinates. Here the published transform agrees. Changing volume
+IDs still requires `volume_transform`. If the catalog also supplies a
+conflicting transform, discovery reports an ambiguous mapping.
+
 ## CT resolution candidates
 
 ```python

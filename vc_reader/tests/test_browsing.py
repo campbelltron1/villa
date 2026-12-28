@@ -229,6 +229,32 @@ class BrowsingTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'contradicts'):
             s.with_source(rep.replace(id='bad'), kind='representation', volume='b')
 
+    def test_representation_on_a_superseded_volume(self):
+        tree = catalog().raw
+        sample = tree['samples']['s']
+        sample['volumes']['historical']['data'].append(artifact('surface-prediction-zarr', 'prediction', level=0))
+        # The supersession supplies an identity to b, which is also connected to a.
+        prediction = Catalog(tree).samples['s'].representations.get(artifact_id='prediction')
+        mappings = prediction.mappable_volumes
+        self.assertEqual([m.id for m in mappings], ['a', 'b'])
+        self.assertEqual(mappings['a'].transform.matrix, Affine.scale(.5).matrix)
+        self.assertEqual(mappings['b'].transform.matrix, Affine.identity().matrix)
+        self.assertEqual(mappings['b'].required_operations, ('volume_transform',))
+        self.assertIsNone(mappings['b'].coverage)
+        self.assertEqual(mappings['historical'].required_operations, ())
+        self.assertEqual([m.id for m in mappings.filter(include_superseded=True)], ['a', 'b', 'historical'])
+        with self.assertRaises(NotFoundError):
+            mappings['c']
+        summary = prediction.summary()
+        self.assertEqual(summary['source_volume'], 'historical')
+        self.assertEqual([m['volume'] for m in summary['mappable_volumes']], ['a', 'b'])
+
+        sample['sample']['properties']['volume_transforms'].append(
+            dict(from_volume_id='historical', transforms=[dict(to_volume_id='b', matrix=Affine.scale(2).matrix)]))
+        conflicting = Catalog(tree).samples['s'].representations.get(artifact_id='prediction')
+        with self.assertRaisesRegex(RuntimeError, 'ambiguous volume transform'):
+            conflicting.summary()
+
     def test_unpublished_source_target_and_historical_mapped_destination(self):
         from test_sources import catalog as source_catalog
         c = source_catalog()
