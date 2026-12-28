@@ -628,6 +628,14 @@ def run_preprocess(
 	)
 
 
+def _uniform_pred_dt_code(mask: np.ndarray, max_dt: int) -> int | None:
+	"""A single class throughout the core and halo puts the other class at infinity."""
+	# The first voxel rules out one case, so at most one full scan is needed.
+	if mask[0, 0, 0]:
+		return 127 + max_dt if mask.all() else None
+	return None if mask.any() else 128 - max_dt
+
+
 def _edt_reader_proc(pred_path, work_list, overlap, pZ, pY, pX,
 					  shm_in_names, shm_shapes, free_q, ready_q, work_q, stop_evt):
 	"""Reader process: grab chunk indices from work_q, free slots from free_q,
@@ -984,18 +992,8 @@ def _compute_pred_dt_slab(
 				return False
 		return True
 
-	stored_pred = set(ZarrWriter.open(pred_path).stored_chunks())
-	pcz, pcy, pcx = (int(v) for v in pred_zarr.chunks)
-
-	def _pred_has_chunks(cz0, cz1, cy0, cy1, cx0, cx1):
-		return any(
-			(iz, iy, ix) in stored_pred
-			for iz in range(cz0 // pcz, (cz1 + pcz - 1) // pcz)
-			for iy in range(cy0 // pcy, (cy1 + pcy - 1) // pcy)
-			for ix in range(cx0 // pcx, (cx1 + pcx - 1) // pcx)
-		)
-
-	# Build work list, skipping chunks whose output already exists
+	# An omitted Zarr chunk decodes to fill values. A surface in the halo can
+	# still affect every voxel in that core. Only skip completed output.
 	work: list[tuple[int, int, int, int, int, int]] = []
 	skipped = 0
 	for cz0 in range(pred_z0, pred_z1, edt_chunk):
@@ -1005,10 +1003,6 @@ def _compute_pred_dt_slab(
 			for cx0 in range(pred_x0, pred_x1, edt_chunk):
 				cx1 = min(pred_x1, cx0 + edt_chunk)
 				if _out_region_complete(cz0, cz1, cy0, cy1, cx0, cx1):
-					skipped += 1
-					continue
-				# Skip if pred zarr has no input data in this region
-				if not _pred_has_chunks(cz0, cz1, cy0, cy1, cx0, cx1):
 					skipped += 1
 					continue
 				work.append((cz0, cz1, cy0, cy1, cx0, cx1))
@@ -1126,24 +1120,27 @@ def _compute_pred_dt_slab(
 		B = len(batch_items)
 
 		# Batch H2D: async upload all chunks to GPU
-		gpu_binaries = []
+		gpu_binaries = {}
+		gpu_results = [None] * B
 		with stream_h2d:
-			for slot, chunk_idx, ashp in batch_items:
+			for i, (slot, chunk_idx, ashp) in enumerate(batch_items):
 				sm = _shm.SharedMemory(name=shm_in_names[slot])
 				buf = np.ndarray(shm_shapes[slot], dtype=np.uint8, buffer=sm.buf)
-				gpu_binaries.append(cp.asarray(buf[:ashp[0], :ashp[1], :ashp[2]]))
+				mask = buf[:ashp[0], :ashp[1], :ashp[2]]
+				gpu_results[i] = _uniform_pred_dt_code(mask, _MAX_DT)
+				if gpu_results[i] is None:
+					gpu_binaries[i] = cp.asarray(mask)
 				sm.close()
 		h2d_evt = stream_h2d.record()
 		_th2d = time.monotonic()
 
 		# Batch EDT + encode on GPU (wait for H2D, then sequential per chunk)
-		gpu_results = []
 		cp.cuda.get_current_stream().wait_event(h2d_evt)
-		for m_gpu in gpu_binaries:
+		for i, m_gpu in gpu_binaries.items():
 			# m_gpu is a uint8 0/1 mask; encode_pred_dt converts it to bool
 			# before inverting it (``~`` on uint8 gives 255/254, see #3069).
-			gpu_results.append(encode_pred_dt(
-				m_gpu, cnd.distance_transform_edt, cp, max_dt=_MAX_DT))
+			gpu_results[i] = encode_pred_dt(
+				m_gpu, cnd.distance_transform_edt, cp, max_dt=_MAX_DT)
 			del m_gpu
 		del gpu_binaries
 		compute_evt = cp.cuda.get_current_stream().record()
@@ -1155,7 +1152,9 @@ def _compute_pred_dt_slab(
 			for i, (slot, chunk_idx, ashp) in enumerate(batch_items):
 				sm_out = _shm.SharedMemory(name=shm_out_names[slot])
 				obuf = np.ndarray(shm_out_shapes[slot], dtype=np.uint8, buffer=sm_out.buf)
-				if ashp == shm_out_shapes[slot]:
+				if isinstance(gpu_results[i], int):
+					obuf[:ashp[0], :ashp[1], :ashp[2]] = gpu_results[i]
+				elif ashp == shm_out_shapes[slot]:
 					gpu_results[i].get(out=obuf)
 				else:
 					obuf[:ashp[0], :ashp[1], :ashp[2]] = cp.asnumpy(gpu_results[i])

@@ -2257,6 +2257,44 @@ class PreprocessCosOmezarrTests(unittest.TestCase):
 			)
 			self.assertEqual(resume_adapter.calls, 0)
 
+	def test_pred_dt_only_saturates_uniform_windows(self):
+		for value, code in ((0, 80), (1, 175)):
+			window = np.full((5, 6, 7), value, dtype=np.uint8)
+			self.assertEqual(preprocess_wrapper._uniform_pred_dt_code(window, 48), code)
+			window[-1, -1, -1] = 1 - value
+			self.assertIsNone(preprocess_wrapper._uniform_pred_dt_code(window, 48))
+
+	def test_pred_dt_plans_empty_core_next_to_surface_and_skips_complete_output(self):
+		shape, chunks = (4, 4, 8), (4, 4, 4)
+		with tempfile.TemporaryDirectory() as td:
+			root = Path(td)
+			path = root / "pred"
+			source = ZarrWriter.create(path, shape=shape, chunks=chunks, dtype="uint8", skip_empty=True)
+			mask = np.zeros(shape, dtype=np.uint8)
+			mask[:, :, 4] = 1
+			source[:] = mask
+			self.assertEqual(set(source.stored_chunks()), {(0, 0, 1)})
+			out = ZarrWriter.create(root / "0", shape=shape, chunks=chunks, dtype="uint8")
+			kwargs = dict(
+				pred_zarr=open_zarr(path), pred_path=str(path), output_level_arr=out,
+				output_omezarr_path=td, output_level_key="0",
+				pred_z0=0, pred_z1=4, pred_y0=0, pred_y1=4, pred_x0=0, pred_x1=4,
+				out_z0=0, out_y0=0, out_x0=0, scaledown=1, overlap=1, ome_chunk=4,
+			)
+			# Stop after planning, before allocating buffers or starting a GPU worker.
+			with (
+				mock.patch.object(preprocess_wrapper, "_HAS_CUPY", True),
+				mock.patch.object(preprocess_wrapper, "cp", create=True) as cp,
+				mock.patch("torch.cuda.is_available", return_value=True),
+				mock.patch("multiprocessing.shared_memory.SharedMemory", side_effect=RuntimeError("planned")) as allocate,
+			):
+				cp.cuda.Device.return_value.mem_info = (1, 0)
+				with self.assertRaisesRegex(RuntimeError, "planned"):
+					preprocess_wrapper._compute_pred_dt_slab(**kwargs)
+				out[:, :, :4] = np.full(chunks, 127, dtype=np.uint8)
+				preprocess_wrapper._compute_pred_dt_slab(**kwargs)
+				self.assertEqual(allocate.call_count, 1)
+
 	def test_predict3d_early_manifest_removes_stale_pred_dt_and_preserves_metadata(self):
 		with tempfile.TemporaryDirectory() as td:
 			root = Path(td)
