@@ -2335,6 +2335,7 @@ class PreprocessCosOmezarrTests(unittest.TestCase):
 			output = mock.Mock(shape=(4, 4, 4))
 			output.chunk_exists.return_value = False
 			with (
+				mock.patch.object(torch.cuda, "is_available", return_value=True),
 				mock.patch.object(preprocess_wrapper, "_HAS_CUPY", True),
 				mock.patch.object(preprocess_wrapper, "cp", create=True) as cp,
 				mock.patch("multiprocessing.shared_memory.SharedMemory", side_effect=slots),
