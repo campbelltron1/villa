@@ -13,7 +13,7 @@ from build_support import load_build
 load_build()
 
 from vc_reader import Affine, Catalog, Companion, Plane, Selection, Source, Storage, VolumeRegistration
-from test_source_storage import array
+from test_source_storage import RemoteFixtureCase, array
 from vc_reader.cuda import is_available
 
 
@@ -38,12 +38,53 @@ def pyramid(path, values, scales):
     return Source(path.name, Storage(str(path), 'zarr', pyramid=True, selection=Selection(level=0)), axes=axes)
 
 
+def make_scroll():
+    return Catalog(dict(samples=dict(s=dict(sample=dict(id='s', properties=dict(type='scroll')), volumes=dict(v=dict(id='v')))))).scrolls['s']
+
+
+class PairedOverviewTests(RemoteFixtureCase):
+    def test_empty_layers_read_registered_labels_and_masks_without_image_chunks(self):
+        image = np.arange(2*16*24, dtype='uint16').reshape(2, 16, 24)
+        render = pyramid(self.root/'render', [image, image[:, ::8, ::8]], [1, 8])
+        # Like the Quick start renders, this level explicitly starts at base pixel
+        # zero. The scale-only label and mask levels instead start at 3.5.
+        attrs = self.root/'render'/'.zattrs'
+        metadata = json.loads(attrs.read_text())
+        level = metadata['multiscales'][0]['datasets'][1]
+        level['coordinateTransformations'].append(dict(type='translation', translation=[0, 0, 0]))
+        attrs.write_text(json.dumps(metadata))
+        render = render.replace(role='image', storage=render.storage.replace(location=self.url+'/render'))
+
+        labels = np.arange(16*24, dtype='uint16').reshape(16, 24)
+        support = (labels % 3 == 0).astype('uint8')
+        label = pyramid(self.root/'label', [labels, labels[4::8, 4::8]], [1, 8]).replace(role='label')
+        mask = pyramid(self.root/'mask', [support, support[4::8, 4::8]], [1, 8]).replace(role='label')
+        label = label.replace(companions=(Companion('supervision', mask, True),))
+        scroll = make_scroll().with_source(render, kind='image', volume='v')
+        scroll = scroll.with_source(label, kind='label', volume='v', image=render.id, same_grid=True)
+        asset = scroll.labels[label.id]
+
+        with asset.open_paired(level=1, layers=slice(0, 0), cache_dir=self.cache) as reader:
+            patch = reader[:, :]
+            self.assertEqual(patch.image.data.shape, (1, 0, 2, 3))
+            self.assertEqual(reader.metadata['label_selection']['array_path'], '0')
+            np.testing.assert_array_equal(patch.label.data, labels[None, ::8, ::8])
+            np.testing.assert_array_equal(patch.label.masks['supervision'], support[None, ::8, ::8])
+        self.assertNotIn('/render/0/0.0.0', self.counts)
+        self.assertNotIn('/render/1/0.0.0', self.counts)
+
+        # A nonempty read must request the same chunk that the overview skipped.
+        with asset.open_paired(level=1, layers=slice(0, 1), cache_dir=self.cache) as reader:
+            np.testing.assert_array_equal(reader[:, :].image.data, image[None, :1, ::8, ::8])
+        self.assertIn('/render/1/0.0.0', self.counts)
+
+
 class PairedTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
-        self.scroll = Catalog(dict(samples=dict(s=dict(sample=dict(id='s', properties=dict(type='scroll')), volumes=dict(v=dict(id='v')))))).scrolls['s']
+        self.scroll = make_scroll()
 
     def source(self, name, values, role):
         path = self.root/name
