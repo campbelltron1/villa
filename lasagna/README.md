@@ -416,9 +416,11 @@ behavior; product-specific Lasagna logic remains in
 
 With `predict3d --pred-dt <prediction.zarr>`, CPU and MPS inference use the
 `edt` package on the CPU for the distance channel. CUDA inference still uses
-CuPy for this step when installed; without CuPy it uses CPU EDT. The CPU
-path expects the prediction to be registered to the base volume at the same
-resolution or at a power-of-two pyramid level no coarser than the output.
+CuPy for this step when installed. Without CuPy it uses CPU EDT.
+The prediction must be at least as fine as the cos output and cover the
+requested region after rounding out to chunk boundaries. If the prediction
+is coarser, use a finer prediction or increase `--cos-scaledown`. CPU EDT
+also requires an exact match to the base grid or a power-of-two pyramid level.
 Start a fresh output when changing the prediction, checkpoint or EDT backend.
 Nonempty unmarked or incompatible distance stores cannot be resumed safely.
 

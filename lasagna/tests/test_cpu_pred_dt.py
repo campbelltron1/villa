@@ -107,6 +107,38 @@ def test_missing_backend_before_publication(tmp_path, monkeypatch):
     assert dst.read_text() == "untouched"
 
 
+@pytest.mark.parametrize("shape, scale, crop, covered", [
+    ((16, 16, 16), 1, None, False),
+    ((16, 16, 16), 1, (0, 0, 0, 16, 16, 16), False),
+    ((31, 32, 32), 1, None, False),
+    ((32, 31, 32), 1, None, False),
+    ((32, 32, 31), 1, (8, 0, 0, 23, 32, 32), False),  # X stop rounds up to 32
+    ((32, 32, 31), 1, (8, 0, 0, 16, 32, 32), True),
+    ((16, 16, 16), 2, None, True),
+    ((32, 32, 32), 2, None, True),
+])
+def test_gpu_pred_dt_coverage_before_output(tmp_path, monkeypatch, shape, scale, crop, covered):
+    base = ZarrWriter.create(tmp_path / "base", shape=(32,)*3, chunks=(8,)*3, dtype="uint8")
+    pred = ZarrWriter.create(tmp_path / "pred", shape=shape, chunks=(8,)*3, dtype="uint8")
+    dst = tmp_path / "out.zarr"
+    monkeypatch.setattr(prep, "_pred_dt_gpu", lambda device: True)
+
+    class ReachedOutput(Exception):
+        pass
+
+    def stop():
+        raise ReachedOutput
+
+    with pytest.raises(ReachedOutput if covered else prep._PredDTIncompatible):
+        prep.run_preprocess_3d(
+            input_path=base.path, base_ref=base.path, pred_dt_path=pred.path,
+            output_path=str(dst), unet3d_checkpoint="unused.pt", device="cpu",
+            tile_size=8, overlap=0, crop_xyzwhd=crop, border=0, cos_scaledown=scale,
+            scaledown=scale, ome_chunk=8, on_output_start=stop,
+        )
+    assert not dst.exists()
+
+
 def test_backend_dispatch_and_guard(monkeypatch, tmp_path):
     # Dispatch only: no claim to have exercised GPU kernels here.
     monkeypatch.setattr(prep, "_HAS_CUPY", True)

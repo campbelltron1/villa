@@ -1724,8 +1724,17 @@ def run_preprocess_3d(
 					f"pred-dt shape {_pred_shape} must match a dyadic level of {base_shape_zyx} "
 					f"up to cos scaledown {effective_cos_sd}; check --base-ref")
 			pred_sd = 1 << shapes.index(_pred_shape)
-		# How many pred voxels per cos output voxel
-		pred_per_cos = max(1, effective_cos_sd // pred_sd)
+		# The writer can downsample but cannot expand a coarse prediction.
+		# Check the chunk-rounded crop, allowing a short axis outside it.
+		pred_per_cos = effective_cos_sd // pred_sd
+		cos_stop = (cos_oz1, cos_oy1, cos_ox1)
+		if pred_per_cos < 1 or any(
+			_ds_end(n, pred_per_cos) < stop for n, stop in zip(_pred_shape, cos_stop)
+		):
+			raise _PredDTIncompatible(
+				f"pred-dt shape {_pred_shape} cannot cover cos output through {cos_stop} "
+				f"at scaledown {effective_cos_sd}. Check --base-ref, use a finer prediction "
+				"or increase --cos-scaledown.")
 		print(f"[predict3d] pred-dt={pred_dt_path} shape={_pred_shape} "
 			  f"pred_sd={pred_sd} pred_per_cos={pred_per_cos}", flush=True)
 		# Validate base_shape is consistent with pred zarr
