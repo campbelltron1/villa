@@ -1338,6 +1338,33 @@ class PreprocessCosOmezarrTests(unittest.TestCase):
 		self.assertIsNotNone(kwargs["input_level"])
 		self.assertEqual(kwargs["ome_compressor"], "none")
 
+	def test_predict3d_invalid_worker_options_preserve_completed_run(self):
+		with tempfile.TemporaryDirectory() as td:
+			root = Path(td)
+			record = root / "inference.json"
+			record.write_bytes(b'{"status":"completed"}')
+			args = [
+				"predict3d", "--input", str(root / "missing.zarr"),
+				"--output", str(root / "volume.zarr"), "--unet-checkpoint", str(root / "missing.pt"),
+			]
+			for flag, value, bound in (("--slots-per-gpu", "0", "> 0"), ("--prefetch-workers", "-1", ">= 0")):
+				with self.subTest(flag=flag), mock.patch("sys.stderr", new_callable=io.StringIO) as err:
+					with self.assertRaises(SystemExit) as exc:
+						cli_main(args + [flag, value])
+					self.assertEqual(exc.exception.code, 2)
+					self.assertIn(f"{flag} must be {bound}", err.getvalue())
+					self.assertEqual(record.read_bytes(), b'{"status":"completed"}')
+					self.assertFalse((root / "volume.zarr").exists())
+
+	def test_predict3d_invalid_worker_options_precede_checkpoint_lookup(self):
+		for field, value, bound in (("slots_per_gpu", 0, "> 0"), ("prefetch_workers", -1, ">= 0")):
+			with self.subTest(field=field), self.assertRaisesRegex(ValueError, f"{field} must be {bound}"):
+				run_preprocess_3d(
+					input_path="missing.zarr", output_path="out.zarr",
+					unet3d_checkpoint="missing.pt", device="cpu", crop_xyzwhd=None,
+					tile_size=None, overlap=0, border=0, **{field: value},
+				)
+
 	def test_predict3d_overall_eta_uses_processed_counts_for_dense_work(self):
 		progress = {
 			"tiles_total": 100,

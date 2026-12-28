@@ -438,6 +438,13 @@ class _TileReadSpec:
 	tile_size: int
 
 
+def validate_input_workers(*, slots_per_gpu: int, prefetch_workers: int) -> None:
+	if int(slots_per_gpu) <= 0:
+		raise ValueError("slots_per_gpu must be > 0")
+	if int(prefetch_workers) < 0:
+		raise ValueError("prefetch_workers must be >= 0")
+
+
 def resolve_inference_devices(
 	*,
 	device: str | torch.device | None = None,
@@ -3058,10 +3065,7 @@ def run_tiled_inference_3d(
 		raise ValueError("parallel tiled inference loads models in workers; pass model=None")
 	if not parallel and model is None:
 		raise ValueError("single-device tiled inference requires a loaded model")
-	if int(slots_per_gpu) <= 0:
-		raise ValueError("slots_per_gpu must be > 0")
-	if int(prefetch_workers) < 0:
-		raise ValueError("prefetch_workers must be >= 0")
+	validate_input_workers(slots_per_gpu=slots_per_gpu, prefetch_workers=prefetch_workers)
 	if int(flush_workers) < 0:
 		raise ValueError("flush_workers must be >= 0")
 	if int(accumulator_workers) < 0:

@@ -86,6 +86,7 @@ try:
 		create_product_omezarr_groups,
 		resolve_inference_devices,
 		run_tiled_inference_3d,
+		validate_input_workers,
 		write_lasagna_product_manifest,
 	)
 except ImportError:
@@ -117,6 +118,7 @@ except ImportError:
 		create_product_omezarr_groups,
 		resolve_inference_devices,
 		run_tiled_inference_3d,
+		validate_input_workers,
 		write_lasagna_product_manifest,
 	)
 
@@ -1407,6 +1409,7 @@ def run_preprocess_3d(
 	pred_dt (if provided) is stored at cos_scaledown resolution with signed
 	distance encoding: outside=[80,127], inside=[128,175], no data=0.
 	"""
+	validate_input_workers(slots_per_gpu=slots_per_gpu, prefetch_workers=prefetch_workers)
 	if tile_size is None:
 		_ckpt_meta = torch.load(unet3d_checkpoint, map_location="cpu", weights_only=False)
 		if not isinstance(_ckpt_meta, dict) or _ckpt_meta.get("patch_size") is None:
@@ -2732,6 +2735,10 @@ def main_predict3d(argv: list[str] | None = None) -> int:
 		not math.isfinite(float(args.input_disk_cache_gib)) or float(args.input_disk_cache_gib) <= 0
 	):
 		p.error("--input-disk-cache-gib must be finite and > 0")
+	if int(args.slots_per_gpu) <= 0:
+		p.error("--slots-per-gpu must be > 0")
+	if int(args.prefetch_workers) < 0:
+		p.error("--prefetch-workers must be >= 0")
 	if int(args.flush_workers) < 0:
 		p.error("--flush-workers must be >= 0")
 	if int(args.accumulator_workers) < 0:
