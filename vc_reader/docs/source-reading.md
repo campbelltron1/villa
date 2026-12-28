@@ -178,6 +178,37 @@ The regression with origin `2**26 + .25` demonstrates why float32 would lose a
 required subvoxel origin. Label IDs and shard offsets use exact integers; no
 bulk float64 coordinate arrays are introduced.
 
+### Map a point between volumes
+
+`ScrollSource.transform(source, target)` maps XYZ points between the two
+**level-0** grids. PHerc0172 volumes `20261206143101` and `20241024131839`
+have the same shape and voxel spacing, yet their registration moves points.
+Both use the block centres above at level 5.
+
+Given a [loaded catalog](discovery.md#collections-and-relationships), map
+the source point to level 0, apply the registration, then invert the
+target's level-to-base transform. The rightmost operation runs first.
+
+```python
+from vc_reader import Affine
+
+scroll = catalog.scrolls["PHerc0172"]
+registration = scroll.transform("20261206143101", "20241024131839")
+if registration is None:
+    raise ValueError("No registration between these volumes")
+
+to_base = Affine.block_reduced(32)
+at_level_5 = to_base.inverse() @ registration @ to_base
+xyz = at_level_5.apply((137, 81, 510))
+# Approximately (137.1765, 81.0576, 509.9574)
+```
+
+Keep fractional coordinates until sampling. Here the nearest level-5
+voxel has the original indices, even though the displacement is 6.1
+level-0 voxels. Applying `registration` directly to the level-5 point
+would put the nearest Y index at 78 instead of 81. If the grids use
+different scales or origins, use each grid's own level-to-base transform.
+
 ## Bounded I/O, decoding, and workers
 
 Remote images stream into seekable disk files. A cache directory's budget is
