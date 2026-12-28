@@ -421,6 +421,8 @@ The prediction must be at least as fine as the cos output and cover the
 requested region after rounding out to chunk boundaries. If the prediction
 is coarser, use a finer prediction or increase `--cos-scaledown`. CPU EDT
 also requires an exact match to the base grid or a power-of-two pyramid level.
+Both backends identify exact levels from all three axes, including a partial
+last slice. For example, a 5×64×64 base has shape 2×16×16 at level 2.
 Start a fresh output when changing the prediction, checkpoint or EDT backend.
 Nonempty unmarked or incompatible distance stores cannot be resumed safely.
 

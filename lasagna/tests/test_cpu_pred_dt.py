@@ -139,6 +139,42 @@ def test_gpu_pred_dt_coverage_before_output(tmp_path, monkeypatch, shape, scale,
     assert not dst.exists()
 
 
+@pytest.mark.parametrize("depth, shape, scale, gpu, ratio, corrected", [
+    (1, (1, 16, 16), 4, True, 1, True),
+    (5, (2, 16, 16), 4, True, 1, True),   # round(5 / 2) suggests level 1
+    (6, (2, 16, 16), 4, True, 1, True),   # old ratio was also 1 despite the wrong stride
+    (7, (2, 16, 16), 8, True, 2, False),
+    (8, (2, 16, 16), 4, True, 1, False),
+    (5, (2, 16, 16), 2, True, None, False),
+    (8, (2, 17, 16), 4, True, 1, False),  # approximate GPU shape
+    (8, (2, 17, 16), 4, False, None, False),
+    (5, (2, 16, 16), 4, False, 1, False),
+])
+def test_pred_dt_shallow_level(tmp_path, monkeypatch, depth, shape, scale, gpu, ratio, corrected):
+    base = ZarrWriter.create(tmp_path / "base", shape=(depth, 64, 64), chunks=(8,)*3, dtype="uint8")
+    pred = ZarrWriter.create(tmp_path / "pred", shape=shape, chunks=(8,)*3, dtype="uint8")
+    dst = tmp_path / "out.zarr"
+    monkeypatch.setattr(prep, "_pred_dt_gpu", lambda device: gpu)
+
+    class ReachedResumeCheck(Exception):
+        pass
+
+    def check(store, marker):
+        assert marker["scale"] == ratio
+        assert marker.get("pred_sd") == (4 if corrected else None)
+        raise ReachedResumeCheck
+
+    monkeypatch.setattr(prep, "_check_pred_dt_resume", check)
+    with pytest.raises(ReachedResumeCheck if ratio else prep._PredDTIncompatible):
+        prep.run_preprocess_3d(
+            input_path=base.path, base_ref=base.path, pred_dt_path=pred.path,
+            output_path=str(dst), unet3d_checkpoint="unused.pt", device="cpu",
+            tile_size=8, overlap=0, crop_xyzwhd=None, border=0, cos_scaledown=scale,
+            scaledown=scale, ome_chunk=8,
+        )
+    assert not dst.exists()
+
+
 def test_backend_dispatch_and_guard(monkeypatch, tmp_path):
     # Dispatch only: no claim to have exercised GPU kernels here.
     monkeypatch.setattr(prep, "_HAS_CUPY", True)

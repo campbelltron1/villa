@@ -1714,16 +1714,18 @@ def run_preprocess_3d(
 		_pred_shape = tuple(int(v) for v in pred_dt_zarr.shape)
 		if len(_pred_shape) != 3:
 			raise ValueError(f"pred-dt array must be 3D (Z,Y,X), got shape {_pred_shape}")
-		# pred zarr scaledown relative to base
-		pred_sd = max(1, round(base_shape_zyx[0] / _pred_shape[0]))
-		if not pred_gpu:
-			# A partial final cell is valid, a differently registered volume isn't.
-			shapes = [_omezarr_level_shape(base_shape_zyx, i) for i in range(cos_level + 1)]
-			if _pred_shape not in shapes or effective_cos_sd != 1 << cos_level:
-				raise _PredDTIncompatible(
-					f"pred-dt shape {_pred_shape} must match a dyadic level of {base_shape_zyx} "
-					f"up to cos scaledown {effective_cos_sd}; check --base-ref")
-			pred_sd = 1 << shapes.index(_pred_shape)
+		# A partial final Z cell can make a factor of four look like two.
+		# Match all axes first, including levels too coarse for this output.
+		z_stride = max(1, round(base_shape_zyx[0] / _pred_shape[0]))
+		last_level = (max(base_shape_zyx) - 1).bit_length()
+		exact_level = next((i for i in range(last_level + 1)
+							if _omezarr_level_shape(base_shape_zyx, i) == _pred_shape), None)
+		if not pred_gpu and (exact_level is None or exact_level > cos_level or effective_cos_sd != 1 << cos_level):
+			raise _PredDTIncompatible(
+				f"pred-dt shape {_pred_shape} must match a dyadic level of {base_shape_zyx} "
+				f"up to cos scaledown {effective_cos_sd}; check --base-ref")
+		# Keep the existing CuPy mapping for approximate shapes.
+		pred_sd = 1 << exact_level if exact_level is not None else z_stride
 		# The writer can downsample but cannot expand a coarse prediction.
 		# Check the chunk-rounded crop, allowing a short axis outside it.
 		pred_per_cos = effective_cos_sd // pred_sd
@@ -1738,9 +1740,6 @@ def run_preprocess_3d(
 		print(f"[predict3d] pred-dt={pred_dt_path} shape={_pred_shape} "
 			  f"pred_sd={pred_sd} pred_per_cos={pred_per_cos}", flush=True)
 		# Validate base_shape is consistent with pred zarr
-		for dim, bs, ps in zip("ZYX", base_shape_zyx, _pred_shape):
-			expected = _omezarr_level_shape(base_shape_zyx, round(_math.log2(pred_sd)) if pred_sd > 1 else 0)
-			break  # just need the tuple
 		pred_level = round(_math.log2(pred_sd)) if pred_sd > 1 else 0
 		expected_pred_shape = _omezarr_level_shape(base_shape_zyx, pred_level)
 		for dim, exp, actual in zip("ZYX", expected_pred_shape, _pred_shape):
@@ -1764,6 +1763,9 @@ def run_preprocess_3d(
 
 	if dt_omezarr_path:
 		dt_marker = _pred_dt_marker(pred_dt_path, _pred_shape, cos_level, pred_per_cos, oc, pred_gpu)
+		if pred_gpu and pred_sd != z_stride:
+			# The old stride can give the same integer ratio but different crop offsets.
+			dt_marker["pred_sd"] = pred_sd
 		dt_stores = [dt_omezarr_path]
 		if output_format == "compact":
 			dt_stores.append(output_path)
