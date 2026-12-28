@@ -12,6 +12,7 @@ import math
 import os
 from pathlib import Path
 import platform
+import stat
 import subprocess
 import sys
 import threading
@@ -2812,6 +2813,29 @@ def main_predict3d(argv: list[str] | None = None) -> int:
 		},
 		"manifest": output_manifest.name,
 	})
+
+	output_started = False
+
+	def start_output() -> None:
+		nonlocal output_started
+		write_provenance(provenance_path, provenance)
+		output_started = True
+
+	def can_record_failure() -> bool:
+		# Until we publish "running", a completed record describes untouched output.
+		if output_started:
+			return True
+		try:
+			if not stat.S_ISREG(provenance_path.lstat().st_mode):
+				return False
+			previous = json.loads(provenance_path.read_text(encoding="utf-8"))
+		except FileNotFoundError:
+			return True
+		except (OSError, ValueError, RecursionError):
+			# Leave unreadable provenance intact and propagate the inference error.
+			return False
+		return isinstance(previous, dict) and previous.get("status") != "completed"
+
 	input_level = None
 	try:
 		input_level = InputLevel(
@@ -2880,7 +2904,7 @@ def main_predict3d(argv: list[str] | None = None) -> int:
 		input_connections=int(args.input_connections),
 		read_ahead_tiles=int(args.read_ahead_tiles),
 		input_level=input_level,
-		on_output_start=lambda: write_provenance(provenance_path, provenance),
+		on_output_start=start_output,
 		)
 		input_level.close()
 		provenance["inference"]["input"]["final_stats"] = input_level.snapshot()
@@ -2892,6 +2916,8 @@ def main_predict3d(argv: list[str] | None = None) -> int:
 	except _MPSResumeRequired:
 		raise
 	except BaseException as error:
+		if not can_record_failure():
+			raise
 		if input_level is not None:
 			input_level.close()
 			provenance["inference"]["input"]["final_stats"] = input_level.snapshot()

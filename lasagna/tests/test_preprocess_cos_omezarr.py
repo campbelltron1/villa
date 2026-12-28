@@ -2323,6 +2323,51 @@ class PreprocessCosOmezarrTests(unittest.TestCase):
 			self.assertEqual(raw["groups"]["pred_dt"]["zarr"], "vol_pred_dt.ome.zarr/0")
 			self.assertEqual(int(np.asarray(dt_arr[0, 0, 0])), 13)
 
+	def test_predict3d_preflight_preserves_prior_provenance_until_output_starts(self):
+		with tempfile.TemporaryDirectory() as td:
+			root = Path(td)
+			scan = _write_zarr_array(root / "input.zarr", (8, 8, 8))
+			group = root / "group.zarr"
+			create_group(group)
+			checkpoint = root / "fixture.pt"
+			torch.save({"patch_size": 8}, checkpoint)
+			bundle = root / "bundle"
+			record = bundle / "inference.json"
+			args = [
+				"predict3d", "--input", str(scan), "--output", str(bundle / "volume.zarr"),
+				"--unet-checkpoint", str(checkpoint), "--device", "cpu",
+				"--input-cache-gib", "0", "--input-io-threads", "1",
+			]
+			invalid = args + ["--base-ref", str(group)]
+			with self.assertRaisesRegex(ValueError, "got group"):
+				cli_main(invalid)
+			self.assertEqual(json.loads(record.read_bytes())["status"], "failed")
+
+			record.write_text('{"run_uuid":"partial"}')
+			with self.assertRaisesRegex(ValueError, "got group"):
+				cli_main(invalid)
+			self.assertEqual(json.loads(record.read_bytes())["status"], "failed")
+
+			previous = b'{"status":"completed","run_uuid":"previous"}'
+			record.write_bytes(previous)
+			with self.assertRaisesRegex(ValueError, "got group"):
+				cli_main(invalid)
+			self.assertEqual(record.read_bytes(), previous)
+			with mock.patch.object(Path, "lstat", side_effect=PermissionError):
+				with self.assertRaisesRegex(ValueError, "got group"):
+					cli_main(invalid)
+			self.assertEqual(record.read_bytes(), previous)
+
+			def interrupt(**kwargs):
+				kwargs["on_output_start"]()
+				self.assertEqual(json.loads(record.read_bytes())["status"], "running")
+				raise KeyboardInterrupt
+
+			with mock.patch.object(preprocess_wrapper, "run_preprocess_3d", side_effect=interrupt):
+				with self.assertRaises(KeyboardInterrupt):
+					cli_main(args + ["--base-ref", str(scan)])
+			self.assertEqual(json.loads(record.read_bytes())["status"], "interrupted")
+
 	def test_direct_predict3d_writes_portable_lasagna_provenance(self):
 		with tempfile.TemporaryDirectory() as td:
 			root = Path(td)
