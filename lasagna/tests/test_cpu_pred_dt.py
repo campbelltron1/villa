@@ -163,3 +163,56 @@ def test_gpu_pred_dt_resume_rejects_old_partial_xy_only(tmp_path):
                 prep._check_pred_dt_resume(tmp_path, marker)
         else:
             prep._check_pred_dt_resume(tmp_path, marker)
+
+
+@pytest.mark.parametrize("extent, pred_y, stop", [
+    (61, 31, (32, 31, 29)),
+    (33, 17, (32, 17, 29)),
+    (61, 30, (32, 30, 28)),  # Preserve the old mapping for approximate shapes.
+])
+def test_gpu_pred_dt_crop_bounds(tmp_path, monkeypatch, extent, pred_y, stop):
+    # A clipped stop can be unaligned (30) or silently miss a whole chunk (16).
+    base = ZarrWriter.create(tmp_path/"base", shape=(63, extent, 57), chunks=(8,)*3, dtype="uint8")
+    pred = ZarrWriter.create(tmp_path/"pred", shape=(32, pred_y, 29), chunks=(8,)*3, dtype="uint8")
+    monkeypatch.setattr(prep, "_pred_dt_gpu", lambda device: True)
+    monkeypatch.setattr(prep.LasagnaCosPredict3DAdapter, "load_model", lambda *a, **kw: None)
+    monkeypatch.setattr("gpu_pause.gpu_pause_context", lambda: None)
+
+    class ReachedSlab(Exception):
+        pass
+
+    def check(**kw):
+        assert kw["use_gpu"] and kw["scaledown"] == 2
+        assert tuple(kw[f"out_{a}0"] for a in "zyx") == (8, 8, 8)
+        assert tuple(kw[f"pred_{a}0"] for a in "zyx") == (16, 16, 16)
+        assert tuple(kw[f"pred_{a}1"] for a in "zyx") == stop
+        raise ReachedSlab
+
+    monkeypatch.setattr(prep, "_compute_pred_dt_slab", check)
+    with pytest.raises(ReachedSlab):
+        prep.run_preprocess_3d(
+            input_path=base.path, base_ref=base.path, pred_dt_path=pred.path,
+            output_path=str(tmp_path/"out.zarr"), unet3d_checkpoint="unused.pt", device="cpu",
+            tile_size=8, overlap=0, border=0, cos_scaledown=4, scaledown=4, ome_chunk=8,
+            crop_xyzwhd=(40, 32, 40, 1, 1, 1),
+        )
+
+
+@pytest.mark.parametrize("cos_sd", [2, 4])
+def test_gpu_pred_dt_refuses_packed_resume_missing_edge(tmp_path, monkeypatch, cos_sd):
+    # The missing column may already have been packed, even on an uncropped retry.
+    from vc_reader.reader import create_group
+
+    base = ZarrWriter.create(tmp_path/"base", shape=(63, 64, 33), chunks=(8,)*3, dtype="uint8")
+    pred = ZarrWriter.create(tmp_path/"pred", shape=(32, 32, 17), chunks=(8,)*3, dtype="uint8")
+    dst = tmp_path/"out.zarr"
+    old = prep._pred_dt_marker(pred.path, pred.shape, cos_sd.bit_length()-1, cos_sd//2, 8, True)
+    create_group(dst).attrs["pred_dt_builder"] = old
+    monkeypatch.setattr(prep, "_pred_dt_gpu", lambda device: True)
+    with pytest.raises(ValueError, match="incompatible pred_dt"):
+        prep.run_preprocess_3d(
+            input_path=base.path, base_ref=base.path, pred_dt_path=pred.path,
+            output_path=str(dst), unet3d_checkpoint="unused.pt", device="cpu",
+            tile_size=8, overlap=0, border=0, cos_scaledown=cos_sd, ome_chunk=8,
+            crop_xyzwhd=None, on_output_start=lambda: pytest.fail("published before preflight"),
+        )

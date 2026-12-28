@@ -1727,6 +1727,12 @@ def run_preprocess_3d(
 			break  # just need the tuple
 		pred_level = round(_math.log2(pred_sd)) if pred_sd > 1 else 0
 		expected_pred_shape = _omezarr_level_shape(base_shape_zyx, pred_level)
+		# CuPy also accepts approximate shapes and non-dyadic scales. Keep their
+		# existing mapping unless one cos cell spans an exact grid of pred cells.
+		pred_on_cos_grid = (
+			_pred_shape == expected_pred_shape and effective_cos_sd == 1 << cos_level
+			and pred_sd * pred_per_cos == effective_cos_sd
+		)
 		for dim, exp, actual in zip("ZYX", expected_pred_shape, _pred_shape):
 			if abs(exp - actual) > 1:
 				raise ValueError(
@@ -1750,6 +1756,12 @@ def run_preprocess_3d(
 		dt_marker = _pred_dt_marker(pred_dt_path, _pred_shape, cos_level, pred_per_cos, oc, pred_gpu)
 		dt_stores = [dt_omezarr_path]
 		if output_format == "compact":
+			# A final partial pred cell can start a new chunk. Older GPU crops
+			# could pack zeros there, which staging alone cannot repair on resume.
+			if pred_gpu and pred_on_cos_grid and any(
+				0 < n % (oc * effective_cos_sd) < pred_sd for n in base_shape_zyx[1:]
+			):
+				dt_marker["version"] = 4
 			dt_stores.append(output_path)
 		for store in dt_stores:
 			_check_pred_dt_resume(store, dt_marker)
@@ -1963,7 +1975,8 @@ def run_preprocess_3d(
 			return
 		base_z0 = cos_oz0 * effective_cos_sd
 		base_z1 = cos_oz1 * effective_cos_sd
-		if not pred_gpu:
+		# Map the rounded output region, including the last partial cell.
+		if not pred_gpu or (crop_xyzwhd is not None and pred_on_cos_grid):
 			pdt_y0, pdt_y1 = cos_oy0 * pred_per_cos, min(cos_oy1 * pred_per_cos, _pred_shape[1])
 			pdt_x0, pdt_x1 = cos_ox0 * pred_per_cos, min(cos_ox1 * pred_per_cos, _pred_shape[2])
 		elif crop_xyzwhd is not None:
