@@ -1,12 +1,22 @@
 """Paired render timings, see README.md (macOS). usage: bench.py WORKDIR setup|prewarm|run CELL [first_repeat last_repeat]"""
-import hashlib, json, os, shutil, subprocess, sys, time
+import argparse
+import hashlib, json, os, shutil, subprocess, time
 from pathlib import Path
 
 import numpy as np
 from vc_object_store import ObjectStore
 
-W = Path(sys.argv[1])
-MODE, CELL = sys.argv[2], sys.argv[3]
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("workdir", type=Path)
+parser.add_argument("mode", choices=("setup", "prewarm", "run"))
+parser.add_argument("cell")
+parser.add_argument("repeats", nargs="*", type=int)
+parser.add_argument("--methods", choices=("ABC", "ABCD", "ABDE"), default="ABC")
+args = parser.parse_args()
+if len(args.repeats) != (2 if args.mode == "run" else 0):
+    parser.error("only run requires first_repeat last_repeat")
+W, MODE, CELL, METHODS = args.workdir.resolve(), args.mode, args.cell, args.methods
+BUILDS = dict(A="main", B="pr", C="pr", D="cat", E="comb")
 S3 = "https://vesuvius-challenge-open-data.s3.us-east-1.amazonaws.com/"
 # sample dir, volume uuid, volume URL, max region side
 CELLS = {
@@ -16,7 +26,7 @@ CELLS = {
     "c0800": ("PHerc0800", "20250521135224", S3 + "PHerc0800/volumes/20250521135224-8.640um-1.2m-116keV-masked.zarr", 2048),
 }
 SAMPLE, VOLUME, URL, SIDE = CELLS[CELL]
-D = W / "work" / CELL
+D = W / "work" / ("" if METHODS == "ABC" else METHODS) / CELL
 STORE = D / "render.vcobj"
 STEPS = ["base", "nudge", "undo1", "brush", "undo2", "large", "undo3"]
 REVISION = "immutable-v1"
@@ -124,7 +134,7 @@ def load_snapshot():
 
 
 def render(cell, method, out, env):
-    build = W / "build" / ("main" if method == "A" else "pr")
+    build = W / "build" / BUILDS[method]
     cx, cy, cw, ch = cell["crop"]
     if [cw, ch] == cell["full"]:
         cx = cy = cw = ch = 0  # whole segment: no crop arguments
@@ -172,7 +182,7 @@ def prewarm():
             set_geometry(cell, step)
             continue
         set_geometry(cell, step)
-        for method in ("A", "C"):
+        for method in ("A", "C" if "C" in METHODS else "E"):
             remove(out)
             before = tree_stats(D / "ct")
             sec = render(cell, method, out, env)
@@ -185,12 +195,12 @@ def run(first, last):
     cell = json.loads((D / "cell.json").read_text())
     env = environment()
     results = D / "results.jsonl"
-    outs = {m: D / f"{m}.zarr" for m in "ABC"}
+    outs = {m: D / f"{m}.zarr" for m in METHODS}
     for rep in range(first, last + 1):
         restore(cell)
         for out in outs.values():
             remove(out)
-        order = "ABC" if rep % 2 else "CBA"
+        order = METHODS if rep % 2 else METHODS[::-1]
         for step in STEPS:
             set_geometry(cell, step)
             recs, sums = {}, {}
@@ -219,21 +229,22 @@ def run(first, last):
                         (D / f"receipt-{step}.json").write_text(json.dumps(
                             dict(inherited=receipt["inherited"], tiles=sorted(receipt["tile_sha256"]))))
             digest = {m: hashlib.sha256(json.dumps(s, sort_keys=True).encode()).hexdigest() for m, s in sums.items()}
-            equal = sums["A"] == sums["B"] == sums["C"]
-            for method in "ABC":
+            equal = bool(sums["A"]) and all(s == sums["A"] for s in sums.values())
+            for method in METHODS:
                 recs[method].update(files=len(sums[method]), tree_sha256=digest[method], equal_to_A=sums[method] == sums["A"])
             with open(results, "a") as fh:
                 for method in order:
                     fh.write(json.dumps(recs[method]) + "\n")
-            print(f"rep {rep} {step:6s} " + " ".join(f"{m}={recs[m]['seconds']:.2f}s" for m in "ABC")
-                  + f" reuse {recs['C']['inherited']}/{recs['C']['tiles']} equal={equal} load {recs['A']['load'][0]}",
+            reuse = f" reuse {recs['C']['inherited']}/{recs['C']['tiles']}" if "C" in METHODS else ""
+            print(f"rep {rep} {step:6s} " + " ".join(f"{m}={recs[m]['seconds']:.2f}s" for m in METHODS)
+                  + f"{reuse} equal={equal} load {recs['A']['load'][0]}",
                   flush=True)
             if not equal:
                 diff = {m: sorted(k for k in set(sums["A"]) | set(sums[m]) if sums["A"].get(k) != sums[m].get(k))[:20]
-                        for m in "BC"}
+                        for m in METHODS[1:]}
                 (D / "MISMATCH.json").write_text(json.dumps(dict(repeat=rep, step=step, diff=diff), indent=1))
                 raise SystemExit("HASH MISMATCH - outputs kept, stopping")
-            if rep == first and step in ("base", "brush", "large"):
+            if "C" in METHODS and rep == first and step in ("base", "brush", "large"):
                 np.savez_compressed(D / f"panel-{step}.npz", full=middle_slice(outs["A"]), incremental=middle_slice(outs["C"]))
     for out in outs.values():
         remove(out)
@@ -244,4 +255,4 @@ if MODE == "setup":
 elif MODE == "prewarm":
     prewarm()
 else:
-    run(int(sys.argv[4]), int(sys.argv[5]))
+    run(*args.repeats)

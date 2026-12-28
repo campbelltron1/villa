@@ -1,5 +1,7 @@
 # Render comparison for villa PR #3029
 
+For #2955 and the combined build, see the [two catalog sessions, per-render records and checker](catalog/). The default commands below still run the original three methods.
+
 Times one saved-surface render through VC3D's `CommandLineToolRunner`, from `execute()` to `toolFinished`, for three methods on the same stored geometry:
 
 - **A:** the renderer and runner at the merge base, `f182f60bde29`.
