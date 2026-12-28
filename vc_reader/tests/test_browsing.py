@@ -161,6 +161,27 @@ class BrowsingTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'level count'):
                 volumes.at_resolution(4, level_counts={a: count})
 
+    def test_resolution_counts_after_catalog_refresh(self):
+        tree = catalog().raw
+        volumes = tree['samples']['s']['volumes']
+        origin = dict(path='b.zarr/', access_roots=[dict(url='https://example.test')])
+        volumes['b']['data'] = [dict(type='ome-zarr-vcd3d', origins=[origin])]
+        before = Catalog(tree).samples['s'].volumes
+        counts = {before[k].source.id: 8 for k in ('a', 'b')}
+        cached = {before['b'].source.storage.location: 8}
+
+        volumes['c']['properties']['pixel_size_um'] = 7.92
+        after = Catalog(tree).samples['s'].volumes
+
+        # At 512 um, a needs level 7 and b needs level 6. Only a has a stable ID.
+        self.assertEqual(before['a'].source.id, after['a'].source.id)
+        self.assertNotEqual(before['b'].source.id, after['b'].source.id)
+        self.assertEqual(after.at_resolution(512, level_counts=counts).get().volume.id, 'a')
+        source = after['b'].source
+        counts[source.id] = cached[source.storage.location]
+        matches = after.at_resolution(512, level_counts=counts)
+        self.assertEqual([(m.volume.id, m.level) for m in matches], [('a', 7), ('b', 6)])
+
     def test_resolution_all_matches_stable_and_metadata_only(self):
         c = catalog()
         with patch('urllib.request.urlopen', side_effect=AssertionError('network request')):
