@@ -139,11 +139,37 @@ placement. Explicit array placement keeps its crop origin and does not acquire
 an extra scale on the same grid. Corresponding-level requests require one exact
 resolution match, including a published cross-volume transform when applicable.
 
-Pyramid levels are block-reduced unless their metadata says otherwise: a level
-that declares a scale but no translation is centred `(s - s0) / 2` beyond the
-finest dataset's origin, because every Open Data CT pyramid is a 2x2x2 mean (level
-L voxel `j` covers level-0 voxels `2^L j .. 2^L (j+1) - 1`). A declared translation
-is honoured. Catalog and TIFF level fallbacks without transformations use
+In a pyramid that halves each axis at every step, voxel `j` at level `L`
+represents the block from `2**L * j` through `2**L * (j + 1) - 1` on that
+axis, clipped at the edge of the volume. Placement uses the nominal block
+centre even for a partial block.
+
+If a level and the finest dataset both declare scales, the reader can
+infer a missing translation. For level scale `s`, it adds
+`(s - s0) / 2` to the finest dataset's origin on each axis, where `s0` is
+the finest scale. An explicit translation, including zero, takes precedence.
+Do not add a second offset to the resolved transform.
+
+For example, level 5 of PHerc0172 volume `20261206143101` has scale 32
+in level-0 voxels. The Zarr v2 store specifies a translation of 15.5
+on each axis. The Delta3D store omits it. Both give the same voxel centres
+at levels 0 through 5. Only the Delta3D store has levels 6 and 7.
+
+```python
+from vc_reader import Affine
+
+# Arrays use ZYX order. Affine points use XYZ order.
+to_base = Affine.block_reduced(2**5)
+assert to_base.apply((0, 0, 0)) == (15.5, 15.5, 15.5)
+z, y, x = 650, 209, 284  # last voxel of the (651, 210, 285) array
+assert to_base.apply((x, y, z)) == (9103.5, 6703.5, 20815.5)
+```
+
+Level 0 has shape `(20820, 6700, 9100)` in ZYX order. The last X and Y
+centres lie four voxels beyond the [level-0 bounds](discovery.md#ct-resolution-candidates)
+at 9099.5 and 6699.5 respectively.
+
+Catalog and TIFF level fallbacks without transformations use
 `Affine.block_reduced(2**level)`. Native `vcr::zarr::Group::placement` and
 `OpenedArray::placement` apply the same rule for C++ consumers.
 
