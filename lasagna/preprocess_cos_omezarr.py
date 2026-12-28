@@ -172,6 +172,22 @@ def _round_up_to_multiple(v: int, f: int) -> int:
 	return ((max(0, int(v)) + f - 1) // f) * f
 
 
+INPUT_SD_MARKER = "predict3d_input_sd"
+
+
+class _InputScaleMismatch(ValueError):
+	"""Reject stale prediction chunks before replacing their provenance."""
+
+
+def _predict3d_input_sd(base_shape: tuple[int, int, int], shape: tuple[int, int, int]) -> int:
+	"""Match the finest exact pyramid level, including partial cells on every axis."""
+	for level in range((int(max(base_shape)) - 1).bit_length() + 1):
+		if _omezarr_level_shape(base_shape, level) == shape:
+			return 1 << level
+	# Preserve the estimate for inputs that are not exact pyramid levels.
+	return max(1, round(base_shape[0] / shape[0]))
+
+
 def _grad_mag_factor_from_input_sd(input_sd: int) -> float:
 	"""Scale grad_mag from input-voxel density units to base-voxel density units."""
 	return 1.0 / float(max(1, int(input_sd)))
@@ -1462,7 +1478,7 @@ def run_preprocess_3d(
 		)
 
 	import math as _math
-	input_sd = max(1, round(base_shape_zyx[0] / sh[0]))
+	input_sd = _predict3d_input_sd(base_shape_zyx, sh)
 
 	# crop_xyzwhd is in BASE coordinates — scale to input resolution
 	crop_input: tuple[int, int, int, int, int, int] | None = None
@@ -1661,12 +1677,20 @@ def run_preprocess_3d(
 	# The marker is a store attribute so it stays with the chunks it describes.
 	kernel_stores = [Path(output_path)] if output_format == "compact" else [
 		Path(path) for path in (cos_omezarr_path, gm_omezarr_path, nx_omezarr_path, ny_omezarr_path)]
+	# Unmarked stores used the rounded Z ratio. A different stride can map
+	# to the same output level but change crop offsets and gradient units.
+	legacy_input_sd = max(1, round(base_shape_zyx[0] / sh[0]))
 	stored_kernels = set()
 	for store in kernel_stores:
 		if any(path.is_file() and not path.name.startswith(".") for path in store.rglob("*")):
 			attrs_path = store / ".zattrs"
-			stored_kernels.add(attrs_path.is_file()
-				and json.loads(attrs_path.read_text()).get(CONV3D_2D_KERNELS_MARKER, False))
+			attrs = json.loads(attrs_path.read_text()) if attrs_path.is_file() else {}
+			if attrs.get(INPUT_SD_MARKER, legacy_input_sd) != input_sd:
+				if owned_input_level:
+					input_level.close()
+				raise _InputScaleMismatch(
+					f"{store}: existing chunks use a different input scale. Choose a new output path.")
+			stored_kernels.add(attrs.get(CONV3D_2D_KERNELS_MARKER, False))
 	if len(stored_kernels) > 1:
 		raise ValueError(f"{output_path}: stores hold chunks from both 3-D convolution kernel paths; "
 			"delete them and rerun")
@@ -1747,6 +1771,8 @@ def run_preprocess_3d(
 	kernel_groups = [create_group(output_path)] if output_format == "compact" else [
 		output_groups[name] for name in ("cos", "grad_mag", "nx", "ny")]
 	for group in kernel_groups:
+		if group.attrs.get(INPUT_SD_MARKER, legacy_input_sd) != input_sd:
+			group.attrs[INPUT_SD_MARKER] = input_sd
 		if group.attrs.get(CONV3D_2D_KERNELS_MARKER, False) != predict_adapter.conv3d_2d_kernels:
 			group.attrs[CONV3D_2D_KERNELS_MARKER] = predict_adapter.conv3d_2d_kernels
 
@@ -2829,7 +2855,7 @@ def main_predict3d(argv: list[str] | None = None) -> int:
 		provenance["inference"]["input"]["remote"] = bool(input_level.remote)
 		input_shape = tuple(input_level.shape)
 		base_shape = _resolve_base_shape(str(args.input), args.base_ref, args.base_scale)
-		input_sd = max(1, round(base_shape[0] / input_shape[0])) if base_shape else None
+		input_sd = _predict3d_input_sd(base_shape, input_shape) if base_shape else None
 		requested = context.get("source", {}).get("requested_group") if isinstance(context.get("source"), dict) else None
 		if requested is None:
 			requested = split_level_location(str(args.input))[1]
@@ -2889,7 +2915,7 @@ def main_predict3d(argv: list[str] | None = None) -> int:
 			provenance, path=provenance_path, status="completed",
 			manifest_path=output_manifest,
 		)
-	except _MPSResumeRequired:
+	except (_MPSResumeRequired, _InputScaleMismatch):
 		raise
 	except BaseException as error:
 		if input_level is not None:

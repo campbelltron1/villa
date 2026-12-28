@@ -1440,6 +1440,62 @@ class PreprocessCosOmezarrTests(unittest.TestCase):
 			self.assertIn("final_z=8/8", out)
 			self.assertNotIn("\n[predict3d] final_z=", out)
 
+	def test_predict3d_input_scale_matches_all_axes_before_rounding_depth(self):
+		for base, shape, expected in (
+			((1, 33, 29), (1, 9, 8), 4),
+			((5, 32, 32), (2, 8, 8), 4),
+			((6, 32, 32), (2, 8, 8), 4),
+			((8, 32, 32), (2, 8, 8), 4),
+			((1, 1, 1), (1, 1, 1), 1),
+			((5, 1, 1), (1, 1, 1), 8),
+			((6, 32, 32), (2, 8, 9), 3),  # Approximate, retain the Z estimate.
+		):
+			with self.subTest(base=base, shape=shape):
+				self.assertEqual(preprocess_wrapper._predict3d_input_sd(base, shape), expected)
+
+	def test_predict3d_input_scale_controls_level_and_provenance(self):
+		from lasagna.inference_provenance import validate_portable_bundle
+		from lasagna.lasagna_volume import LasagnaVolume
+
+		for layout, name in (("compact", "volume.zarr"), ("legacy", "volume.lasagna.json")):
+			with self.subTest(layout=layout), tempfile.TemporaryDirectory() as td:
+				root = Path(td)
+				output = root / "bundle" / name
+				base = _write_zarr_array(root / "base", (1, 32, 32))
+				source = _write_zarr_array(root / "input", (1, 8, 8))
+				checkpoint = root / "model.pt"
+				torch.save({}, checkpoint)
+				args = [
+					"predict3d", "--input", str(source), "--base-ref", str(base),
+					"--output", str(output), "--output-format", layout,
+					"--unet-checkpoint", str(checkpoint), "--device", "cpu",
+					"--tile-size", "8", "--overlap", "0", "--border", "0",
+					"--cos-scaledown", "1", "--scaledown", "1", "--ome-chunk", "8",
+					"--flush-workers", "0", "--input-cache-gib", "0", "--input-io-threads", "1",
+				]
+				pause = types.SimpleNamespace(gpu_pause_context=lambda: None)
+				with mock.patch.dict(sys.modules, {"gpu_pause": pause}), mock.patch.object(
+					preprocess_wrapper.LasagnaCosPredict3DAdapter, "load_model", return_value=_ConstantPredict3dModel(),
+				):
+					self.assertEqual(cli_main(args), 0)
+					volume = LasagnaVolume.load(output)
+					self.assertEqual(volume.channel_group("cos")[0].scaledown, 2)
+					self.assertEqual(volume.grad_mag_factor, 0.25)
+					record = json.loads((output.parent / "inference.json").read_text())
+					self.assertEqual(record["source_scale"]["source_to_base_factor"], 4)
+					self.assertEqual(cli_main(args), 0)
+					# Simulate an unmarked store from the depth-only planner.
+					store = output if layout == "compact" else output.parent / "volume_ny.ome.zarr"
+					attrs = store / ".zattrs"
+					data = json.loads(attrs.read_text())
+					del data[preprocess_wrapper.INPUT_SD_MARKER]
+					attrs.write_text(json.dumps(data))
+					before = {p: p.read_bytes() for p in output.parent.rglob("*") if p.is_file()}
+					with self.assertRaisesRegex(ValueError, "input scale"):
+						cli_main(args)
+					self.assertEqual({p: p.read_bytes() for p in output.parent.rglob("*") if p.is_file()}, before)
+					validate_portable_bundle(output.parent)
+
 	def test_grad_mag_factor_uses_input_scale_not_output_level(self):
 		self.assertEqual(_grad_mag_factor_from_input_sd(1), 1.0)
 		self.assertEqual(_grad_mag_factor_from_input_sd(4), 0.25)

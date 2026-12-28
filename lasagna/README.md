@@ -498,6 +498,11 @@ the synchronous A/B baseline. The native `accumulator_add` module runtime-
 dispatches an AVX-512F+F16C row kernel where available and uses a portable
 fallback elsewhere; the package is never globally compiled for AVX-512.
 
+For an exact pyramid level, `predict3d` infers the input stride from all three
+axes. For example, a 5×32×32 base has shape 2×8×8 at stride four. Other shapes
+keep the rounded depth estimate. If the old estimate differs, use a new output
+path so resumed chunks keep consistent crop coordinates and gradient units.
+
 The input is opened through `vc_reader`, so `--input` may be a local level
 directory or a remote OME-Zarr level URL (`s3://bucket/volume.zarr/1`,
 `https://.../volume.zarr/1`); there is no separate download step. A remote
