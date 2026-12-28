@@ -82,6 +82,7 @@ try:
 		_read_tile_zarr,
 		_remove_path_quiet,
 		_resolve_base_shape,
+		_validated_tile_geometry,
 		build_product_omezarr_pyramids,
 		create_product_omezarr_groups,
 		resolve_inference_devices,
@@ -113,6 +114,7 @@ except ImportError:
 		_read_tile_zarr,
 		_remove_path_quiet,
 		_resolve_base_shape,
+		_validated_tile_geometry,
 		build_product_omezarr_pyramids,
 		create_product_omezarr_groups,
 		resolve_inference_devices,
@@ -1431,6 +1433,7 @@ def run_preprocess_3d(
 		raise ValueError("input_cache_gib must be finite and >= 0")
 	if int(prefetch_tiles_per_gpu) <= 0 or int(input_io_threads) <= 0:
 		raise ValueError("prefetch_tiles_per_gpu and input_io_threads must be > 0")
+	pad0, _ = _validated_tile_geometry(tile_size, overlap, border, (cos_scaledown, scaledown))
 
 	from lasagna.compact_zarr import CompactOutputAdapter, resolve_output
 	output_location, output_format = resolve_output(output_path, output_format)
@@ -1762,8 +1765,6 @@ def run_preprocess_3d(
 	# chunks exist, and the flush skips writing existing chunks.
 	sd_fine = cos_sd
 	sd_coarse = other_sd
-	pad0 = max(0, int(border))
-	stride = max(1, tile_size - overlap)
 	sd_max = max(sd_fine, sd_coarse)
 	Zp_acc = _round_up_to_multiple(nz + 2 * pad0, sd_max)
 	Yp_acc = _round_up_to_multiple(ny + 2 * pad0, sd_max)
@@ -2770,6 +2771,17 @@ def main_predict3d(argv: list[str] | None = None) -> int:
 	checkpoint_payload = torch.load(args.unet_checkpoint, map_location="cpu", weights_only=True)
 	checkpoint_meta = checkpoint_payload if isinstance(checkpoint_payload, dict) else {}
 	effective_tile_size = args.tile_size if args.tile_size is not None else checkpoint_meta.get("patch_size")
+	if effective_tile_size is None:
+		p.error("checkpoint does not store patch_size; pass --tile-size explicitly")
+	effective_tile_size = int(effective_tile_size)
+	try:
+		_validated_tile_geometry(
+			effective_tile_size, args.overlap, args.border, (args.cos_scaledown, args.scaledown),
+		)
+	except ValueError as exc:
+		p.error(str(exc))
+	if args.tile_size is None:
+		print(f"[predict3d] tile_size={effective_tile_size} from checkpoint metadata", flush=True)
 	provenance.update({
 		"checkpoint": {
 			"sha256": sha256_file(args.unet_checkpoint),
@@ -2785,7 +2797,7 @@ def main_predict3d(argv: list[str] | None = None) -> int:
 			"cos_scaledown_factor_from_input": int(args.cos_scaledown),
 			"normal_scaledown_factor_from_input": int(args.scaledown),
 			"crop_xyzwhd_base": list(args.crop_xyzwhd) if args.crop_xyzwhd else None,
-			"tile_size": int(effective_tile_size) if effective_tile_size is not None else None,
+			"tile_size": effective_tile_size,
 			"border": int(args.border),
 			"overlap": int(args.overlap),
 			"ome_chunk": int(args.ome_chunk),
@@ -2847,7 +2859,7 @@ def main_predict3d(argv: list[str] | None = None) -> int:
 		device=args.device,
 		devices=args.devices,
 		crop_xyzwhd=tuple(int(v) for v in args.crop_xyzwhd) if args.crop_xyzwhd else None,
-		tile_size=int(args.tile_size) if args.tile_size is not None else None,
+		tile_size=effective_tile_size,
 		overlap=int(args.overlap),
 		border=int(args.border),
 		cos_scaledown=int(args.cos_scaledown),

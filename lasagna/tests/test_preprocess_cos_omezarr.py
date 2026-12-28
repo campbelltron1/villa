@@ -1302,10 +1302,44 @@ class PreprocessCosOmezarrTests(unittest.TestCase):
 		self.assertEqual(kwargs["ome_chunk"], 32)
 		self.assertIsNone(kwargs["ome_compressor"])
 
+	def test_predict3d_tile_alignment_preserves_completed_record(self):
+		with tempfile.TemporaryDirectory() as td:
+			root = Path(td)
+			checkpoint = root / "model.pt"
+			torch.save({"patch_size": 10}, checkpoint)
+			record = root / "inference.json"
+			record.write_bytes(b'{"status":"completed"}')
+			args = [
+				"predict3d", "--input", str(root / "missing.zarr"),
+				"--output", str(root / "volume.zarr"), "--unet-checkpoint", str(checkpoint),
+				"--cos-scaledown", "2", "--scaledown", "4",
+			]
+			for tile, overlap, border, error in (
+				(None, 2, 0, "tile_size=10"), (12, 2, 0, "stride=10"), (12, 4, 2, "border=2"),
+			):
+				options = ["--overlap", str(overlap), "--border", str(border)]
+				if tile is not None:
+					options += ["--tile-size", str(tile)]
+				with self.subTest(error=error), mock.patch("sys.stderr", new_callable=io.StringIO) as err:
+					with self.assertRaises(SystemExit) as exc:
+						cli_main(args + options)
+					self.assertEqual(exc.exception.code, 2)
+					self.assertIn(f"{error} must be divisible by inference_scaledown=4", err.getvalue())
+					self.assertEqual(record.read_bytes(), b'{"status":"completed"}')
+					self.assertFalse((root / "volume.zarr").exists())
+
+	def test_predict3d_tile_alignment_precedes_direct_input_open(self):
+		with self.assertRaisesRegex(ValueError, "stride=10 must be divisible by inference_scaledown=4"):
+			run_preprocess_3d(
+				input_path="missing.zarr", output_path="out.zarr",
+				unet3d_checkpoint="missing.pt", device="cpu", crop_xyzwhd=None,
+				tile_size=12, overlap=2, border=0, cos_scaledown=4, scaledown=2,
+			)
+
 	def test_predict3d_cli_forwards_shared_multi_gpu_pipeline_options(self):
 		args = [
 			"predict3d", "--input", "in.zarr", "--output", "out.lasagna.json",
-			"--unet-checkpoint", "model.pt", "--tile-size", "64",
+			"--unet-checkpoint", "model.pt", "--tile-size", "64", "--overlap", "32",
 			"--devices", "cuda:0,cuda:2", "--prefetch-workers", "6",
 			"--slots-per-gpu", "3",
 			"--flush-workers", "6",

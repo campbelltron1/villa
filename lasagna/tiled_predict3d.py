@@ -3010,6 +3010,19 @@ def _iter_canonical_tile_events(
 				yield int(tz), int(ty), int(tx), iy == len(y_positions) - 1 and ix == len(x_positions) - 1, next_tz
 
 
+def _validated_tile_geometry(
+	tile_size: int, overlap: int, border: int, scales: Iterable[int],
+) -> tuple[int, int]:
+	"""Return the effective padding and stride after checking every output grid."""
+	pad = max(0, int(border))
+	stride = max(1, int(tile_size) - int(overlap))
+	for sd in sorted({max(1, int(scale)) for scale in scales}):
+		for label, value in (("tile_size", tile_size), ("stride", stride), ("border", pad)):
+			if int(value) % sd:
+				raise ValueError(f"{label}={value} must be divisible by inference_scaledown={sd}")
+	return pad, stride
+
+
 @cooperative_signals
 def run_tiled_inference_3d(
 	model,
@@ -3048,8 +3061,6 @@ def run_tiled_inference_3d(
 	volume_shape = tuple(int(v) for v in zarr_arr.shape)
 	z0, z1, y0, y1, x0, x1 = (int(v) for v in crop_slices)
 	nz, ny, nx = z1 - z0, y1 - y0, x1 - x0
-	pad = max(0, int(border))
-	stride = max(1, int(tile_size) - int(overlap))
 	resolved_devices = tuple(devices or (device,))
 	from lasagna.cooperative_inference import enabled as cooperative_enabled, IncrementalWorkers, gpu_worker
 	managed = cooperative_factory is not None or cooperative_enabled(resolved_devices)
@@ -3111,10 +3122,7 @@ def run_tiled_inference_3d(
 		if len(input_scales) != 1:
 			raise ValueError(f"products disagree on selected input scale: {sorted(input_scales)}")
 	sd_max = max(scales.values())
-	for sd in sorted(set(scales.values())):
-		for label, value in (("tile_size", tile_size), ("stride", stride), ("border", pad)):
-			if int(value) % sd:
-				raise ValueError(f"{label}={value} must be divisible by inference_scaledown={sd}")
+	pad, stride = _validated_tile_geometry(tile_size, overlap, border, scales.values())
 	Zp = _round_up_to_multiple(nz + 2 * pad, sd_max)
 	Yp = _round_up_to_multiple(ny + 2 * pad, sd_max)
 	Xp = _round_up_to_multiple(nx + 2 * pad, sd_max)
