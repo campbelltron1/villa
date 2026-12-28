@@ -167,6 +167,36 @@ def _ds_index(v: int, f: int) -> int:
 	return max(0, int(v) // int(f))
 
 
+class _EmptyPredict3DCrop(ValueError):
+	"""No inference was started, so keep any previous run's provenance."""
+
+
+def _predict3d_crop_bounds(
+	*,
+	shape_zyx: tuple[int, int, int],
+	base_shape_zyx: tuple[int, int, int],
+	input_sd: int,
+	crop_xyzwhd: tuple[int, int, int, int, int, int] | None,
+) -> tuple[int, int, int, int, int, int]:
+	"""Cover the half-open base crop with whole input voxels, clipped to both grids."""
+	if crop_xyzwhd is None:
+		return 0, shape_zyx[0], 0, shape_zyx[1], 0, shape_zyx[2]
+
+	z0, z1, y0, y1, x0, x1 = _crop_xyzwhd_bounds(shape_zyx=base_shape_zyx, crop_xyzwhd=crop_xyzwhd)
+
+	def interval(lo: int, hi: int, size: int) -> tuple[int, int]:
+		# Round the exclusive end, not the length. Keep empty intervals empty.
+		start = min(size, _ds_index(lo, input_sd))
+		stop = min(size, _ds_end(hi, input_sd)) if hi > lo else start
+		return start, stop
+
+	return (
+		*interval(z0, z1, shape_zyx[0]),
+		*interval(y0, y1, shape_zyx[1]),
+		*interval(x0, x1, shape_zyx[2]),
+	)
+
+
 def _round_up_to_multiple(v: int, f: int) -> int:
 	f = max(1, int(f))
 	return ((max(0, int(v)) + f - 1) // f) * f
@@ -1464,23 +1494,16 @@ def run_preprocess_3d(
 	import math as _math
 	input_sd = max(1, round(base_shape_zyx[0] / sh[0]))
 
-	# crop_xyzwhd is in BASE coordinates — scale to input resolution
-	crop_input: tuple[int, int, int, int, int, int] | None = None
-	if crop_xyzwhd is not None:
-		bx, by, bz, bw, bh, bd = (int(v) for v in crop_xyzwhd)
-		crop_input = (
-			bx // input_sd, by // input_sd, bz // input_sd,
-			max(1, bw // input_sd), max(1, bh // input_sd), max(1, bd // input_sd),
-		)
-
-	z0, z1, y0, y1, x0, x1 = _crop_xyzwhd_bounds(shape_zyx=sh, crop_xyzwhd=crop_input)
+	z0, z1, y0, y1, x0, x1 = _predict3d_crop_bounds(
+		shape_zyx=sh, base_shape_zyx=base_shape_zyx, input_sd=input_sd, crop_xyzwhd=crop_xyzwhd,
+	)
 	nz = z1 - z0
 	ny = y1 - y0
 	nx_dim = x1 - x0
 	if nz <= 0 or ny <= 0 or nx_dim <= 0:
-		raise ValueError(
+		raise _EmptyPredict3DCrop(
 			f"empty crop: x=[{x0},{x1}) y=[{y0},{y1}) z=[{z0},{z1}) in shape={sh}\n"
-			f"  base crop={crop_xyzwhd} → input crop={crop_input} (input_sd={input_sd})"
+			f"  base crop={crop_xyzwhd} in base shape={base_shape_zyx} (input_sd={input_sd})"
 		)
 
 	resolved_devices = resolve_inference_devices(device=device, devices=devices, auto_mps=True)
@@ -2668,7 +2691,8 @@ def main_predict3d(argv: list[str] | None = None) -> int:
 	p.add_argument("--source-to-base", type=float, default=1.0,
 		help="Source volume to base (VC3D) coordinate factor.")
 	p.add_argument("--crop", "--crop-xyzwhd", dest="crop_xyzwhd", type=int, nargs=6, default=None,
-		metavar=("X", "Y", "Z", "W", "H", "D"), help="Crop region: x y z w h d.")
+		metavar=("X", "Y", "Z", "W", "H", "D"),
+		help="Crop in base voxels. Include every overlapping input voxel, then expand to output chunks.")
 	p.add_argument("--pred-dt", default=None, help="Prediction zarr for distance-to-surface channel.")
 	p.add_argument("--device", default=None,
 		help='Device, e.g. "cuda", "mps" or "cpu" (default: cuda if available, else mps, else cpu).')
@@ -2889,7 +2913,7 @@ def main_predict3d(argv: list[str] | None = None) -> int:
 			provenance, path=provenance_path, status="completed",
 			manifest_path=output_manifest,
 		)
-	except _MPSResumeRequired:
+	except (_MPSResumeRequired, _EmptyPredict3DCrop):
 		raise
 	except BaseException as error:
 		if input_level is not None:

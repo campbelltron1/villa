@@ -37,6 +37,7 @@ def _train_module():
 from preprocess_cos_omezarr import (
 	LasagnaCosPredict3DAdapter,
 	_grad_mag_factor_from_input_sd,
+	_predict3d_crop_bounds,
 	cli_main,
 	run_preprocess_3d,
 )
@@ -1073,6 +1074,49 @@ class PreprocessCosOmezarrTests(unittest.TestCase):
 						n_levels=3,
 						ome_chunk=4,
 					)
+
+	def test_predict3d_crop_includes_every_intersecting_input_voxel(self):
+		# Base X [31, 33) crosses the boundary between two 16-voxel input chunks.
+		def bounds(crop, sd=2):
+			return _predict3d_crop_bounds(
+				shape_zyx=tuple((n + sd - 1) // sd for n in (45, 53, 63)),
+				base_shape_zyx=(45, 53, 63), input_sd=sd, crop_xyzwhd=crop,
+			)
+
+		self.assertEqual(bounds((31, 6, 3, 2, 5, 2)), (1, 3, 3, 6, 15, 17))
+		self.assertEqual(bounds((0, 0, 0, 33, 8, 4)), (0, 2, 0, 4, 0, 17))
+		self.assertEqual(bounds((32, 8, 4, 4, 4, 4)), (2, 4, 4, 6, 16, 18))
+		self.assertEqual(bounds((-1, 51, 43, 2, 9, 5), 4), (10, 12, 12, 14, 0, 1))
+		self.assertEqual(bounds((31, 6, 3, 2, 5, 2), 1), (3, 5, 6, 11, 31, 33))
+		self.assertEqual(bounds(None), (0, 23, 0, 27, 0, 32))
+
+		# Rounding an empty interval outwards must not turn it into a voxel.
+		for x, width in ((31, 0), (31, -2), (-3, 3), (63, 1)):
+			with self.subTest(x=x, width=width):
+				*_, x0, x1 = bounds((x, 0, 0, width, 1, 1))
+				self.assertEqual(x0, x1)
+
+	def test_predict3d_empty_crop_preserves_existing_provenance(self):
+		with tempfile.TemporaryDirectory() as td:
+			root = Path(td)
+			input_path = _write_zarr_array(root / "input.zarr", (8, 8, 8))
+			checkpoint = root / "fixture.pt"
+			torch.save({"patch_size": 8}, checkpoint)
+			bundle = root / "bundle"
+			bundle.mkdir()
+			provenance = bundle / "inference.json"
+			previous = b'{"status":"completed"}'
+			provenance.write_bytes(previous)
+			for x, width in ((1, 0), (16, 1)):
+				with self.subTest(x=x, width=width):
+					with self.assertRaisesRegex(ValueError, "empty crop"):
+						cli_main([
+							"predict3d", "--input", str(input_path), "--base-ref", str(input_path),
+							"--base-scale", "1", "--output", str(bundle / "volume.zarr"),
+							"--unet-checkpoint", str(checkpoint), "--device", "cpu",
+							"--crop", str(x), "0", "0", str(width), "1", "1",
+						])
+					self.assertEqual(provenance.read_bytes(), previous)
 
 	def test_predict3d_opts_into_mps_without_overriding_explicit_cpu(self):
 		with tempfile.TemporaryDirectory() as td:
