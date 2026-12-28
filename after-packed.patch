@@ -1,0 +1,113 @@
+diff --git a/lasagna/README.md b/lasagna/README.md
+index 21d8924c4..a6d83d747 100644
+--- a/lasagna/README.md
++++ b/lasagna/README.md
+@@ -440,6 +440,8 @@ The prediction must be at least as fine as the cos output and cover the
+ requested region after rounding out to chunk boundaries. If the prediction
+ is coarser, use a finer prediction or increase `--cos-scaledown`. CPU EDT
+ also requires an exact match to the base grid or a power-of-two pyramid level.
++Both backends identify exact levels from all three axes, including a partial
++last slice. For example, a 5×64×64 base has shape 2×16×16 at level 2.
+ Start a fresh output when changing the prediction, checkpoint or EDT backend.
+ Nonempty unmarked or incompatible distance stores cannot be resumed safely.
+ For compact output built with CuPy, start a new output path if the old
+diff --git a/lasagna/preprocess_cos_omezarr.py b/lasagna/preprocess_cos_omezarr.py
+index 5fae382e9..b9fc191e7 100644
+--- a/lasagna/preprocess_cos_omezarr.py
++++ b/lasagna/preprocess_cos_omezarr.py
+@@ -1718,16 +1718,18 @@ def run_preprocess_3d(
+ 		_pred_shape = tuple(int(v) for v in pred_dt_zarr.shape)
+ 		if len(_pred_shape) != 3:
+ 			raise ValueError(f"pred-dt array must be 3D (Z,Y,X), got shape {_pred_shape}")
+-		# pred zarr scaledown relative to base
+-		pred_sd = max(1, round(base_shape_zyx[0] / _pred_shape[0]))
+-		if not pred_gpu:
+-			# A partial final cell is valid, a differently registered volume isn't.
+-			shapes = [_omezarr_level_shape(base_shape_zyx, i) for i in range(cos_level + 1)]
+-			if _pred_shape not in shapes or effective_cos_sd != 1 << cos_level:
+-				raise _PredDTIncompatible(
+-					f"pred-dt shape {_pred_shape} must match a dyadic level of {base_shape_zyx} "
+-					f"up to cos scaledown {effective_cos_sd}; check --base-ref")
+-			pred_sd = 1 << shapes.index(_pred_shape)
++		# A partial final Z cell can make a factor of four look like two.
++		# Match all axes first, including levels too coarse for this output.
++		z_stride = max(1, round(base_shape_zyx[0] / _pred_shape[0]))
++		last_level = (max(base_shape_zyx) - 1).bit_length()
++		exact_level = next((i for i in range(last_level + 1)
++							if _omezarr_level_shape(base_shape_zyx, i) == _pred_shape), None)
++		if not pred_gpu and (exact_level is None or exact_level > cos_level or effective_cos_sd != 1 << cos_level):
++			raise _PredDTIncompatible(
++				f"pred-dt shape {_pred_shape} must match a dyadic level of {base_shape_zyx} "
++				f"up to cos scaledown {effective_cos_sd}; check --base-ref")
++		# Keep the existing CuPy mapping for approximate shapes.
++		pred_sd = 1 << exact_level if exact_level is not None else z_stride
+ 		# The writer can downsample but cannot expand a coarse prediction.
+ 		# Check the chunk-rounded crop, allowing a short axis outside it.
+ 		pred_per_cos = effective_cos_sd // pred_sd
+@@ -1742,9 +1744,6 @@ def run_preprocess_3d(
+ 		print(f"[predict3d] pred-dt={pred_dt_path} shape={_pred_shape} "
+ 			  f"pred_sd={pred_sd} pred_per_cos={pred_per_cos}", flush=True)
+ 		# Validate base_shape is consistent with pred zarr
+-		for dim, bs, ps in zip("ZYX", base_shape_zyx, _pred_shape):
+-			expected = _omezarr_level_shape(base_shape_zyx, round(_math.log2(pred_sd)) if pred_sd > 1 else 0)
+-			break  # just need the tuple
+ 		pred_level = round(_math.log2(pred_sd)) if pred_sd > 1 else 0
+ 		expected_pred_shape = _omezarr_level_shape(base_shape_zyx, pred_level)
+ 		for dim, exp, actual in zip("ZYX", expected_pred_shape, _pred_shape):
+@@ -1768,6 +1767,9 @@ def run_preprocess_3d(
+ 
+ 	if dt_omezarr_path:
+ 		dt_marker = _pred_dt_marker(pred_dt_path, _pred_shape, cos_level, pred_per_cos, oc, pred_gpu)
++		if pred_gpu and pred_sd != z_stride:
++			# The old stride can give the same integer ratio but different crop offsets.
++			dt_marker["pred_sd"] = pred_sd
+ 		dt_stores = [(dt_omezarr_path, dt_marker)]
+ 		if output_format == "compact":
+ 			# Rebuilding staging cannot replace zeros already packed by the old
+diff --git a/lasagna/tests/test_cpu_pred_dt.py b/lasagna/tests/test_cpu_pred_dt.py
+index 7f20769b6..5b4d97295 100644
+--- a/lasagna/tests/test_cpu_pred_dt.py
++++ b/lasagna/tests/test_cpu_pred_dt.py
+@@ -139,6 +139,42 @@ def test_gpu_pred_dt_coverage_before_output(tmp_path, monkeypatch, shape, scale,
+     assert not dst.exists()
+ 
+ 
++@pytest.mark.parametrize("depth, shape, scale, gpu, ratio, corrected", [
++    (1, (1, 16, 16), 4, True, 1, True),
++    (5, (2, 16, 16), 4, True, 1, True),   # round(5 / 2) suggests level 1
++    (6, (2, 16, 16), 4, True, 1, True),   # old ratio was also 1 despite the wrong stride
++    (7, (2, 16, 16), 8, True, 2, False),
++    (8, (2, 16, 16), 4, True, 1, False),
++    (5, (2, 16, 16), 2, True, None, False),
++    (8, (2, 17, 16), 4, True, 1, False),  # approximate GPU shape
++    (8, (2, 17, 16), 4, False, None, False),
++    (5, (2, 16, 16), 4, False, 1, False),
++])
++def test_pred_dt_shallow_level(tmp_path, monkeypatch, depth, shape, scale, gpu, ratio, corrected):
++    base = ZarrWriter.create(tmp_path / "base", shape=(depth, 64, 64), chunks=(8,)*3, dtype="uint8")
++    pred = ZarrWriter.create(tmp_path / "pred", shape=shape, chunks=(8,)*3, dtype="uint8")
++    dst = tmp_path / "out.zarr"
++    monkeypatch.setattr(prep, "_pred_dt_gpu", lambda device: gpu)
++
++    class ReachedResumeCheck(Exception):
++        pass
++
++    def check(store, marker):
++        assert marker["scale"] == ratio
++        assert marker.get("pred_sd") == (4 if corrected else None)
++        raise ReachedResumeCheck
++
++    monkeypatch.setattr(prep, "_check_pred_dt_resume", check)
++    with pytest.raises(ReachedResumeCheck if ratio else prep._PredDTIncompatible):
++        prep.run_preprocess_3d(
++            input_path=base.path, base_ref=base.path, pred_dt_path=pred.path,
++            output_path=str(dst), unet3d_checkpoint="unused.pt", device="cpu",
++            tile_size=8, overlap=0, crop_xyzwhd=None, border=0, cos_scaledown=scale,
++            scaledown=scale, ome_chunk=8,
++        )
++    assert not dst.exists()
++
++
+ def test_backend_dispatch_and_guard(monkeypatch, tmp_path):
+     # Dispatch only: no claim to have exercised GPU kernels here.
+     monkeypatch.setattr(prep, "_HAS_CUPY", True)
