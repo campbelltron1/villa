@@ -1,0 +1,169 @@
+diff --git a/lasagna/README.md b/lasagna/README.md
+index 9aa326805..1c0819ca4 100644
+--- a/lasagna/README.md
++++ b/lasagna/README.md
+@@ -498,6 +498,11 @@ the synchronous A/B baseline. The native `accumulator_add` module runtime-
+ dispatches an AVX-512F+F16C row kernel where available and uses a portable
+ fallback elsewhere; the package is never globally compiled for AVX-512.
+ 
++For an exact pyramid level, `predict3d` infers the input stride from all three
++axes. For example, a 5×32×32 base has shape 2×8×8 at stride four. Other shapes
++keep the rounded depth estimate. If the old estimate differs, use a new output
++path so resumed chunks keep consistent crop coordinates and gradient units.
++
+ The input is opened through `vc_reader`, so `--input` may be a local level
+ directory or a remote OME-Zarr level URL (`s3://bucket/volume.zarr/1`,
+ `https://.../volume.zarr/1`); there is no separate download step. A remote
+diff --git a/lasagna/preprocess_cos_omezarr.py b/lasagna/preprocess_cos_omezarr.py
+index 1e04600e3..a284b697f 100644
+--- a/lasagna/preprocess_cos_omezarr.py
++++ b/lasagna/preprocess_cos_omezarr.py
+@@ -202,6 +202,22 @@ def _round_up_to_multiple(v: int, f: int) -> int:
+ 	return ((max(0, int(v)) + f - 1) // f) * f
+ 
+ 
++INPUT_SD_MARKER = "predict3d_input_sd"
++
++
++class _InputScaleMismatch(ValueError):
++	"""Reject stale prediction chunks before replacing their provenance."""
++
++
++def _predict3d_input_sd(base_shape: tuple[int, int, int], shape: tuple[int, int, int]) -> int:
++	"""Match the finest exact pyramid level, including partial cells on every axis."""
++	for level in range((int(max(base_shape)) - 1).bit_length() + 1):
++		if _omezarr_level_shape(base_shape, level) == shape:
++			return 1 << level
++	# Preserve the estimate for inputs that are not exact pyramid levels.
++	return max(1, round(base_shape[0] / shape[0]))
++
++
+ def _grad_mag_factor_from_input_sd(input_sd: int) -> float:
+ 	"""Scale grad_mag from input-voxel density units to base-voxel density units."""
+ 	return 1.0 / float(max(1, int(input_sd)))
+@@ -1492,7 +1508,7 @@ def run_preprocess_3d(
+ 		)
+ 
+ 	import math as _math
+-	input_sd = max(1, round(base_shape_zyx[0] / sh[0]))
++	input_sd = _predict3d_input_sd(base_shape_zyx, sh)
+ 
+ 	z0, z1, y0, y1, x0, x1 = _predict3d_crop_bounds(
+ 		shape_zyx=sh, base_shape_zyx=base_shape_zyx, input_sd=input_sd, crop_xyzwhd=crop_xyzwhd,
+@@ -1684,12 +1700,20 @@ def run_preprocess_3d(
+ 	# The marker is a store attribute so it stays with the chunks it describes.
+ 	kernel_stores = [Path(output_path)] if output_format == "compact" else [
+ 		Path(path) for path in (cos_omezarr_path, gm_omezarr_path, nx_omezarr_path, ny_omezarr_path)]
++	# Unmarked stores used the rounded Z ratio. A different stride can map
++	# to the same output level but change crop offsets and gradient units.
++	legacy_input_sd = max(1, round(base_shape_zyx[0] / sh[0]))
+ 	stored_kernels = set()
+ 	for store in kernel_stores:
+ 		if any(path.is_file() and not path.name.startswith(".") for path in store.rglob("*")):
+ 			attrs_path = store / ".zattrs"
+-			stored_kernels.add(attrs_path.is_file()
+-				and json.loads(attrs_path.read_text()).get(CONV3D_2D_KERNELS_MARKER, False))
++			attrs = json.loads(attrs_path.read_text()) if attrs_path.is_file() else {}
++			if attrs.get(INPUT_SD_MARKER, legacy_input_sd) != input_sd:
++				if owned_input_level:
++					input_level.close()
++				raise _InputScaleMismatch(
++					f"{store}: existing chunks use a different input scale. Choose a new output path.")
++			stored_kernels.add(attrs.get(CONV3D_2D_KERNELS_MARKER, False))
+ 	if len(stored_kernels) > 1:
+ 		raise ValueError(f"{output_path}: stores hold chunks from both 3-D convolution kernel paths; "
+ 			"delete them and rerun")
+@@ -1770,6 +1794,8 @@ def run_preprocess_3d(
+ 	kernel_groups = [create_group(output_path)] if output_format == "compact" else [
+ 		output_groups[name] for name in ("cos", "grad_mag", "nx", "ny")]
+ 	for group in kernel_groups:
++		if group.attrs.get(INPUT_SD_MARKER, legacy_input_sd) != input_sd:
++			group.attrs[INPUT_SD_MARKER] = input_sd
+ 		if group.attrs.get(CONV3D_2D_KERNELS_MARKER, False) != predict_adapter.conv3d_2d_kernels:
+ 			group.attrs[CONV3D_2D_KERNELS_MARKER] = predict_adapter.conv3d_2d_kernels
+ 
+@@ -2853,7 +2879,7 @@ def main_predict3d(argv: list[str] | None = None) -> int:
+ 		provenance["inference"]["input"]["remote"] = bool(input_level.remote)
+ 		input_shape = tuple(input_level.shape)
+ 		base_shape = _resolve_base_shape(str(args.input), args.base_ref, args.base_scale)
+-		input_sd = max(1, round(base_shape[0] / input_shape[0])) if base_shape else None
++		input_sd = _predict3d_input_sd(base_shape, input_shape) if base_shape else None
+ 		requested = context.get("source", {}).get("requested_group") if isinstance(context.get("source"), dict) else None
+ 		if requested is None:
+ 			requested = split_level_location(str(args.input))[1]
+@@ -2913,7 +2939,7 @@ def main_predict3d(argv: list[str] | None = None) -> int:
+ 			provenance, path=provenance_path, status="completed",
+ 			manifest_path=output_manifest,
+ 		)
+-	except (_MPSResumeRequired, _EmptyPredict3DCrop):
++	except (_MPSResumeRequired, _InputScaleMismatch, _EmptyPredict3DCrop):
+ 		raise
+ 	except BaseException as error:
+ 		if input_level is not None:
+diff --git a/lasagna/tests/test_preprocess_cos_omezarr.py b/lasagna/tests/test_preprocess_cos_omezarr.py
+index ecf1306fb..18b61f3d6 100644
+--- a/lasagna/tests/test_preprocess_cos_omezarr.py
++++ b/lasagna/tests/test_preprocess_cos_omezarr.py
+@@ -1484,6 +1484,62 @@ class PreprocessCosOmezarrTests(unittest.TestCase):
+ 			self.assertIn("final_z=8/8", out)
+ 			self.assertNotIn("\n[predict3d] final_z=", out)
+ 
++	def test_predict3d_input_scale_matches_all_axes_before_rounding_depth(self):
++		for base, shape, expected in (
++			((1, 33, 29), (1, 9, 8), 4),
++			((5, 32, 32), (2, 8, 8), 4),
++			((6, 32, 32), (2, 8, 8), 4),
++			((8, 32, 32), (2, 8, 8), 4),
++			((1, 1, 1), (1, 1, 1), 1),
++			((5, 1, 1), (1, 1, 1), 8),
++			((6, 32, 32), (2, 8, 9), 3),  # Approximate, retain the Z estimate.
++		):
++			with self.subTest(base=base, shape=shape):
++				self.assertEqual(preprocess_wrapper._predict3d_input_sd(base, shape), expected)
++
++	def test_predict3d_input_scale_controls_level_and_provenance(self):
++		from lasagna.inference_provenance import validate_portable_bundle
++		from lasagna.lasagna_volume import LasagnaVolume
++
++		for layout, name in (("compact", "volume.zarr"), ("legacy", "volume.lasagna.json")):
++			with self.subTest(layout=layout), tempfile.TemporaryDirectory() as td:
++				root = Path(td)
++				output = root / "bundle" / name
++				base = _write_zarr_array(root / "base", (1, 32, 32))
++				source = _write_zarr_array(root / "input", (1, 8, 8))
++				checkpoint = root / "model.pt"
++				torch.save({}, checkpoint)
++				args = [
++					"predict3d", "--input", str(source), "--base-ref", str(base),
++					"--output", str(output), "--output-format", layout,
++					"--unet-checkpoint", str(checkpoint), "--device", "cpu",
++					"--tile-size", "8", "--overlap", "0", "--border", "0",
++					"--cos-scaledown", "1", "--scaledown", "1", "--ome-chunk", "8",
++					"--flush-workers", "0", "--input-cache-gib", "0", "--input-io-threads", "1",
++				]
++				pause = types.SimpleNamespace(gpu_pause_context=lambda: None)
++				with mock.patch.dict(sys.modules, {"gpu_pause": pause}), mock.patch.object(
++					preprocess_wrapper.LasagnaCosPredict3DAdapter, "load_model", return_value=_ConstantPredict3dModel(),
++				):
++					self.assertEqual(cli_main(args), 0)
++					volume = LasagnaVolume.load(output)
++					self.assertEqual(volume.channel_group("cos")[0].scaledown, 2)
++					self.assertEqual(volume.grad_mag_factor, 0.25)
++					record = json.loads((output.parent / "inference.json").read_text())
++					self.assertEqual(record["source_scale"]["source_to_base_factor"], 4)
++					self.assertEqual(cli_main(args), 0)
++					# Simulate an unmarked store from the depth-only planner.
++					store = output if layout == "compact" else output.parent / "volume_ny.ome.zarr"
++					attrs = store / ".zattrs"
++					data = json.loads(attrs.read_text())
++					del data[preprocess_wrapper.INPUT_SD_MARKER]
++					attrs.write_text(json.dumps(data))
++					before = {p: p.read_bytes() for p in output.parent.rglob("*") if p.is_file()}
++					with self.assertRaisesRegex(ValueError, "input scale"):
++						cli_main(args)
++					self.assertEqual({p: p.read_bytes() for p in output.parent.rglob("*") if p.is_file()}, before)
++					validate_portable_bundle(output.parent)
++
+ 	def test_grad_mag_factor_uses_input_scale_not_output_level(self):
+ 		self.assertEqual(_grad_mag_factor_from_input_sd(1), 1.0)
+ 		self.assertEqual(_grad_mag_factor_from_input_sd(4), 0.25)
