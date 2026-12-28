@@ -1,0 +1,19 @@
+--- a/lasagna/tests/test_cpu_pred_dt.py
++++ b/lasagna/tests/test_cpu_pred_dt.py
+@@ -127,7 +127,6 @@
+ def test_gpu_pred_dt_writer_keeps_partial_cells(tmp_path):
+     from multiprocessing.shared_memory import SharedMemory
+     from queue import Queue
+-    from threading import Event
+ 
+     # A core clipped at both XY edges, sampled at z=0 and z=2.
+     expected = np.arange(80, 104, dtype=np.uint8).reshape(2, 3, 4)
+@@ -142,7 +141,7 @@
+         shm.buf[:data.nbytes] = data.tobytes()
+         prep._edt_writer_proc(
+             tmp_path, 1, [(0, 3, 0, 5, 0, 7)], 48, *shape,
+-            0, 0, 0, 0, 0, 0, 2, [shm.name], [shape], write_q, free_q, Event(),
++            0, 0, 0, 0, 0, 0, 2, [shm.name], [shape], write_q, free_q,
+         )
+     finally:
+         shm.close()
