@@ -1,0 +1,7 @@
+ok private cache
+ok initial catalog
+ok online and offline share one manifest
+ok online uses replacement
+ok offline sees replacement
+ok original handle intact
+ok missing file has no stale offline result
