@@ -118,8 +118,9 @@ All full-resolution and catalog-convention pyramid matches within tolerance are 
 including nearby matches when another volume matches exactly. Ordering is
 resolution difference, scroll ID, volume ID, level, source ID. Tolerance
 is 0.5% by default. Candidates start `verified=False`; `.resolve()` checks
-storage and returns a confirmed copy. `.open()` runs the same checks. Missing
-levels, contradictory spacing, and contradictory shapes fail explicitly.
+the stored spacing and, when the catalog gives a base shape, the level
+dimensions. It returns a verified copy. `.open()` runs the same checks.
+Missing levels and contradictions fail explicitly.
 Neither method resamples CT. `volume.level(n).open()` selects a stored level
 explicitly, using its actual storage transform for aligned sampling.
 
@@ -148,6 +149,13 @@ eight levels respectively.
 Counts from 1 through 63 apply only to the named pyramids. Other sources
 keep their defaults. The search reads no storage and still estimates
 spacing, so resolve the match before relying on its grid.
+
+Use the [level transform](source-reading.md) to map voxel centres. Even a
+verified level can end in a partial block. For example, the compressed
+PHerc0257 volume `20250821151750` has 18872 slices at level 0 and 148 at
+level 7. The last level-7 slice maps to `147 * 128 + 63.5 = 18879.5` in
+level-0 coordinates, beyond the upper edge at `18871.5`. Check bounds
+before sampling the base volume at a mapped point.
 
 ## Flattened paired reads
 
