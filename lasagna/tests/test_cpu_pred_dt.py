@@ -122,3 +122,21 @@ def test_backend_dispatch_and_guard(monkeypatch, tmp_path):
     for key, val in dict(backend="cupy", version=2, scale=1, source="other").items():
         with pytest.raises(ValueError, match="incompatible pred_dt"):
             prep._check_pred_dt_resume(tmp_path, {**marker, key: val})
+
+
+def test_resume_distinguishes_uint8_and_boolean_gpu_masks(tmp_path):
+    import json
+    args = (str(tmp_path / "pred"), (32, 32, 32), 0, 1, 8)
+    cpu = prep._pred_dt_marker(*args, False)
+    gpu = prep._pred_dt_marker(*args, True)
+    attrs = tmp_path / ".zattrs"
+    # A complete store can contain distances computed with ~uint8 instead of ~bool.
+    previous = {**gpu, "backend": "cupy-main-u8", "version": 2}
+    attrs.write_text(json.dumps({"pred_dt_builder": previous}))
+    with pytest.raises(ValueError, match="incompatible pred_dt"):
+        prep._check_pred_dt_resume(tmp_path, gpu)
+    assert json.loads(attrs.read_text())["pred_dt_builder"] == previous
+    for current in (cpu, gpu):
+        attrs.write_text(json.dumps({"pred_dt_builder": current}))
+        prep._check_pred_dt_resume(tmp_path, current)
+    assert (cpu["backend"], cpu["version"]) == ("edt", 3)

@@ -801,7 +801,8 @@ def _pred_dt_gpu(device_type):
 def _pred_dt_marker(source, shape, level, scale, chunk, gpu):
 	# Do not embed private paths or signed URLs in published metadata.
 	location = source if is_remote(source) else str(Path(source).resolve())
-	backend = "cupy-main-u8" if gpu else "edt"
+	# Old CuPy stores inverted uint8 masks. Reusing their chunks would mix encodings.
+	backend = "cupy-bool" if gpu else "edt"
 	# CPU version 2 discarded distances in unstored fill chunks.
 	return dict(version=2 if gpu else 3, source=hashlib.sha256(location.encode()).hexdigest(),
 				shape=list(shape), level=level, scale=scale, chunk=chunk, backend=backend)
