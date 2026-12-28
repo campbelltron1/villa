@@ -2293,6 +2293,67 @@ class PreprocessCosOmezarrTests(unittest.TestCase):
 			old_raw = json.loads(backups[0].read_text(encoding="utf-8"))
 			self.assertIn("pred_dt", old_raw["groups"])
 
+	def test_pred_dt_waits_for_slow_readers_and_accepts_a_last_queued_chunk(self):
+		from queue import Empty
+
+		ready = mock.Mock()
+		item = (0, 1, (2, 2, 2))
+		ready.get.side_effect = [Empty, Empty, item]
+		reader, writer = mock.Mock(exitcode=None), mock.Mock(exitcode=None)
+		self.assertEqual(preprocess_wrapper._next_edt_chunk(ready, [reader], [writer]), item)
+		self.assertTrue(all(call.kwargs["timeout"] > 0 for call in ready.get.call_args_list))
+
+		reader.exitcode = 0
+		ready.get.side_effect = Empty
+		ready.get_nowait.return_value = item
+		self.assertEqual(preprocess_wrapper._next_edt_chunk(ready, [reader], [writer]), item)
+		ready.get_nowait.side_effect = Empty
+		with self.assertRaisesRegex(RuntimeError, "readers exited before all chunks"):
+			preprocess_wrapper._next_edt_chunk(ready, [reader], [writer])
+
+	def test_pred_dt_detects_worker_exit_while_waiting_for_a_slot(self):
+		from queue import Empty
+
+		ready = mock.Mock()
+		ready.get.side_effect = [Empty, AssertionError("waited again after worker exit")]
+		reader, writer = mock.Mock(pid=1, exitcode=None), mock.Mock(pid=2, exitcode=23)
+		with self.assertRaisesRegex(RuntimeError, "pred_dt writer 2 exited with code 23"):
+			preprocess_wrapper._next_edt_chunk(ready, [reader], [writer])
+
+		ready.get.side_effect = [Empty, AssertionError("waited again after worker exit")]
+		reader.exitcode, writer.exitcode = 17, None
+		with self.assertRaisesRegex(RuntimeError, "pred_dt reader 1 exited with code 17"):
+			preprocess_wrapper._next_edt_chunk(ready, [reader], [writer])
+
+	def test_pred_dt_releases_slots_if_a_writer_cannot_start(self):
+		reader, writer = mock.Mock(), mock.Mock()
+		reader.is_alive.side_effect = [True, False]
+		writer.start.side_effect = OSError("writer startup failed")
+		slots = [mock.Mock() for _ in range(64)]
+		with tempfile.TemporaryDirectory() as td:
+			source = _write_zarr_array(Path(td) / "pred.zarr", (4, 4, 4))
+			output = mock.Mock(shape=(4, 4, 4))
+			output.chunk_exists.return_value = False
+			with (
+				mock.patch.object(preprocess_wrapper, "_HAS_CUPY", True),
+				mock.patch.object(preprocess_wrapper, "cp", create=True) as cp,
+				mock.patch("multiprocessing.shared_memory.SharedMemory", side_effect=slots),
+				mock.patch("multiprocessing.Process", side_effect=[reader, writer]),
+			):
+				cp.cuda.Device.return_value.mem_info = (1024, 0)
+				with self.assertRaisesRegex(OSError, "writer startup failed"):
+					preprocess_wrapper._compute_pred_dt_slab(
+						pred_zarr=open_zarr(source), pred_path=str(source), output_level_arr=output,
+						output_omezarr_path=td, output_level_key="0",
+						pred_z0=0, pred_y0=0, pred_x0=0, pred_z1=4, pred_y1=4, pred_x1=4,
+						out_z0=0, out_y0=0, out_x0=0, scaledown=1, overlap=0, ome_chunk=4,
+					)
+		reader.terminate.assert_called_once_with()
+		reader.join.assert_called_once()
+		for slot in slots:
+			slot.close.assert_called_once_with()
+			slot.unlink.assert_called_once_with()
+
 	def test_pred_dt_writer_drains_last_batch_at_shutdown(self):
 		from collections import deque
 		from multiprocessing.shared_memory import SharedMemory

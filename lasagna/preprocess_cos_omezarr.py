@@ -622,20 +622,18 @@ def run_preprocess(
 
 
 def _edt_reader_proc(pred_path, work_list, overlap, pZ, pY, pX,
-					  shm_in_names, shm_shapes, free_q, ready_q, work_q, stop_evt):
-	"""Reader process: grab chunk indices from work_q, free slots from free_q,
-	read zarr into shared memory, signal ready_q.  Module-level for pickling."""
+					  shm_in_names, shm_shapes, free_q, ready_q, next_chunk):
+	"""Claim a chunk, read it into a free slot and pass the slot to the GPU."""
 	import multiprocessing.shared_memory as _shm2
 	pred = open_zarr(pred_path, threads=4)
-	_n = 0; _t_wq = 0.0; _t_fq = 0.0; _t_read = 0.0; _t_copy = 0.0
-	while not stop_evt.is_set():
+	_n = 0; _t_claim = 0.0; _t_fq = 0.0; _t_read = 0.0; _t_copy = 0.0
+	while True:
 		_t0 = time.monotonic()
-		try:
-			chunk_idx = work_q.get(timeout=0.1)
-		except Exception:
-			if work_q.empty():
-				break
-			continue
+		with next_chunk.get_lock():
+			chunk_idx = next_chunk.value
+			if chunk_idx >= len(work_list):
+				return
+			next_chunk.value += 1
 		_t1 = time.monotonic()
 		slot = free_q.get()
 		_t2 = time.monotonic()
@@ -660,10 +658,10 @@ def _edt_reader_proc(pred_path, work_list, overlap, pZ, pY, pX,
 
 		ready_q.put((slot, chunk_idx, ashp))
 
-		_n += 1; _t_wq += _t1-_t0; _t_fq += _t2-_t1; _t_read += _t3-_t2; _t_copy += _t4-_t3
+		_n += 1; _t_claim += _t1-_t0; _t_fq += _t2-_t1; _t_read += _t3-_t2; _t_copy += _t4-_t3
 		if _n % 20 == 0:
 			print(f"  [reader pid={os.getpid()}] n={_n} "
-				  f"work_q={1000*_t_wq/_n:.0f} free_q={1000*_t_fq/_n:.0f} "
+				  f"claim={1000*_t_claim/_n:.0f} free_q={1000*_t_fq/_n:.0f} "
 				  f"read={1000*_t_read/_n:.0f} copy={1000*_t_copy/_n:.0f}ms/chunk",
 				  flush=True)
 
@@ -753,6 +751,32 @@ def _edt_writer_proc(out_path, out_level, work_list, overlap, pZ, pY, pX,
 				  flush=True)
 
 
+def _next_edt_chunk(ready_q, readers, writers):
+	"""Slow reads are fine. A dead worker can strand the entire ring."""
+	from queue import Empty
+
+	while True:
+		try:
+			return ready_q.get(timeout=1)
+		except Empty:
+			for writer in writers:
+				if writer.exitcode is not None:
+					raise RuntimeError(f"pred_dt writer {writer.pid} exited with code {writer.exitcode}") from None
+			readers_done = True
+			for reader in readers:
+				code = reader.exitcode
+				if code is None:
+					readers_done = False
+				elif code != 0:
+					raise RuntimeError(f"pred_dt reader {reader.pid} exited with code {code}") from None
+			if readers_done:
+				# A last item may have arrived between the timeout and exit.
+				try:
+					return ready_q.get_nowait()
+				except Empty:
+					raise RuntimeError("pred_dt readers exited before all chunks were ready") from None
+
+
 def _finish_edt_writers(write_q, writers):
 	# Only the parent produces writes. Its sentinels follow the last batch
 	# in FIFO order, even if a writer hasn't started reading yet.
@@ -795,8 +819,6 @@ def _compute_pred_dt_slab(
 	if not _HAS_CUPY:
 		raise ImportError("pred-dt requires CuPy for GPU EDT")
 
-
-	_MAX_DT = 48
 	pZ, pY, pX = (int(v) for v in pred_zarr.shape)
 
 	# EDT chunk = power-of-two multiple of out_chunk_in_pred that fits GPU memory.
@@ -904,7 +926,7 @@ def _compute_pred_dt_slab(
 	# No array pickling through IPC — only slot indices through queues.
 	# Readers write into shared memory, GPU reads from it, writers read from it.
 	import multiprocessing.shared_memory as _shm
-	from multiprocessing import Process, Queue, Event
+	from multiprocessing import Process, Queue, Value
 
 	N_SLOTS = 32  # ring buffer depth — enough to keep GPU fed
 	padded_side = edt_chunk + 2 * overlap  # max buffer dim per axis
@@ -914,65 +936,79 @@ def _compute_pred_dt_slab(
 	# Allocate shared memory slots (input bool + output uint8)
 	shm_in: list[_shm.SharedMemory] = []
 	shm_out: list[_shm.SharedMemory] = []
-	shm_in_names: list[str] = []
-	shm_out_names: list[str] = []
-	for i in range(N_SLOTS):
-		si = _shm.SharedMemory(create=True, size=buf_bytes)
-		so = _shm.SharedMemory(create=True, size=buf_bytes)
-		shm_in.append(si)
-		shm_out.append(so)
-		shm_in_names.append(si.name)
-		shm_out_names.append(so.name)
 
-	shm_shapes = [buf_shape] * N_SLOTS
-	shm_out_shapes = [buf_shape] * N_SLOTS
+	# Claim work on demand. Preloading every index leaves the queue feeder
+	# blocked on a full pipe if its readers die before consuming the backlog.
+	next_chunk = Value("q", 0)
+	free_q, ready_q, write_q = Queue(), Queue(), Queue()
+	readers, writers = [], []
+	try:
+		for slot in range(N_SLOTS):
+			shm_in.append(_shm.SharedMemory(create=True, size=buf_bytes))
+			shm_out.append(_shm.SharedMemory(create=True, size=buf_bytes))
+			free_q.put(slot)
 
-	# Queues: free slots, read-ready, write-ready
-	free_q: Queue = Queue()
-	ready_q: Queue = Queue()
-	write_q: Queue = Queue()
-	stop_evt = Event()
+		shm_in_names = [shm.name for shm in shm_in]
+		shm_out_names = [shm.name for shm in shm_out]
+		shm_shapes = [buf_shape] * N_SLOTS
+		for _ in range(n_workers):
+			p = Process(target=_edt_reader_proc,
+						args=(pred_path, work, overlap, pZ, pY, pX,
+							  shm_in_names, shm_shapes, free_q, ready_q, next_chunk))
+			p.daemon = True
+			p.start()
+			readers.append(p)
 
-	# Seed free queue with (slot, chunk_idx) pairs
-	for chunk_idx in range(n_chunks):
-		# Assign to slots round-robin; readers will block on free_q when full
-		pass
-	# Actually: seed with empty slots, then feed chunk indices separately
-	work_q: Queue = Queue()  # chunk indices to process
-	for ci in range(n_chunks):
-		work_q.put(ci)
-	for s in range(N_SLOTS):
-		free_q.put(s)
+		for _ in range(n_workers):
+			p = Process(target=_edt_writer_proc,
+						args=(output_omezarr_path, output_level_key, work, overlap, pZ, pY, pX,
+							  pred_z0, pred_y0, pred_x0, out_z0, out_y0, out_x0,
+							  scaledown, shm_out_names, shm_shapes,
+							  write_q, free_q, n_levels))
+			p.daemon = True
+			p.start()
+			writers.append(p)
 
-	# Launch reader and writer processes
-	n_readers = min(n_workers, n_chunks)
-	n_writers = min(n_workers, n_chunks)
-	readers = []
-	for _ in range(n_readers):
-		p = Process(target=_edt_reader_proc,
-					args=(pred_path, work, overlap, pZ, pY, pX,
-						  shm_in_names, shm_shapes, free_q, ready_q, work_q, stop_evt))
-		p.daemon = True
-		p.start()
-		readers.append(p)
+		_dispatch_edt_batches(ready_q, write_q, readers, writers, shm_in_names, shm_out_names,
+							  shm_shapes, n_chunks, edt_chunk, progress, t0)
+		_finish_edt_writers(write_q, writers)
+		for reader in readers:
+			reader.join()
+			if reader.exitcode != 0:
+				raise RuntimeError(f"pred_dt reader {reader.pid} exited with code {reader.exitcode}")
+	except BaseException:
+		# On failure a peer may be blocked indefinitely waiting for a slot.
+		for worker in readers + writers:
+			if worker.is_alive():
+				worker.terminate()
+		for worker in readers + writers:
+			worker.join(timeout=5)
+			if worker.is_alive():
+				worker.kill()
+				worker.join()
+		for q in (free_q, ready_q, write_q):
+			q.cancel_join_thread()
+		raise
+	finally:
+		for q in (free_q, ready_q, write_q):
+			q.close()
+		for shm in shm_in + shm_out:
+			shm.close()
+			shm.unlink()
+		cp.get_default_memory_pool().free_all_blocks()
+	print(f"\r[pred_dt] {n_chunks} chunks in {time.time() - t0:.1f}s" + " " * 30,
+		  flush=True)
 
-	writers = []
-	for _ in range(n_writers):
-		p = Process(target=_edt_writer_proc,
-					args=(output_omezarr_path, output_level_key, work, overlap, pZ, pY, pX,
-						  pred_z0, pred_y0, pred_x0, out_z0, out_y0, out_x0,
-						  scaledown, shm_out_names, shm_out_shapes,
-						  write_q, free_q, n_levels))
-		p.daemon = True
-		p.start()
-		writers.append(p)
 
+def _dispatch_edt_batches(ready_q, write_q, readers, writers, shm_in_names, shm_out_names,
+						  shm_shapes, n_chunks, edt_chunk, progress, t0):
+	import multiprocessing.shared_memory as _shm
+
+	_MAX_DT = 48
 	# Main process: pipelined GPU loop with 3 CUDA streams.
 	# stream_h2d uploads chunk N+1 while stream_compute runs EDT on chunk N
 	# and stream_d2h downloads chunk N-1's result.  All three overlap.
 	gpu_done = 0
-	_t_loop_sum = 0.0
-
 
 	BATCH = 8  # process this many chunks per GPU round-trip
 	stream_h2d = cp.cuda.Stream(non_blocking=True)
@@ -982,8 +1018,7 @@ def _compute_pred_dt_slab(
 	while gpu_done < n_chunks:
 		# Collect a batch of ready chunks (up to BATCH, at least 1)
 		_tw0 = time.monotonic()
-		batch_items = []
-		batch_items.append(ready_q.get())  # block for at least one
+		batch_items = [_next_edt_chunk(ready_q, readers, writers)]
 		while len(batch_items) < BATCH and not ready_q.empty():
 			try:
 				batch_items.append(ready_q.get_nowait())
@@ -1022,8 +1057,8 @@ def _compute_pred_dt_slab(
 			stream_d2h.wait_event(compute_evt)
 			for i, (slot, chunk_idx, ashp) in enumerate(batch_items):
 				sm_out = _shm.SharedMemory(name=shm_out_names[slot])
-				obuf = np.ndarray(shm_out_shapes[slot], dtype=np.uint8, buffer=sm_out.buf)
-				if ashp == shm_out_shapes[slot]:
+				obuf = np.ndarray(shm_shapes[slot], dtype=np.uint8, buffer=sm_out.buf)
+				if ashp == shm_shapes[slot]:
 					gpu_results[i].get(out=obuf)
 				else:
 					obuf[:ashp[0], :ashp[1], :ashp[2]] = cp.asnumpy(gpu_results[i])
@@ -1068,20 +1103,6 @@ def _compute_pred_dt_slab(
 			  f"B={B}"
 			  f"{overall}{finalized}  ",
 			  end="", flush=True)
-
-	# All inputs have reached the GPU. Only readers may stop immediately.
-	stop_evt.set()
-	for p in readers:
-		p.join(timeout=5)
-	try:
-		_finish_edt_writers(write_q, writers)
-	finally:
-		for shm in shm_in + shm_out:
-			shm.close()
-			shm.unlink()
-		cp.get_default_memory_pool().free_all_blocks()
-	print(f"\r[pred_dt] {n_chunks} chunks in {time.time() - t0:.1f}s" + " " * 30,
-		  flush=True)
 
 
 def _compute_pred_dt_channel(
