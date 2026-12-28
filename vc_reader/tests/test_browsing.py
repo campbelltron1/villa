@@ -222,6 +222,23 @@ class BrowsingTests(unittest.TestCase):
         label = Catalog(tree).samples['s'].labels.ink(artifact_id='new')
         self.assertEqual(label.surface_volumes.zarr().artifact_id, 'render2')
 
+        # A replacement on the same segment and volume does not change the label's target.
+        named = next(a for a in segment['data'] if a['id'] == 'render2')
+        named['properties'] = dict(superseded_by=dict(path='render1'))
+        view = Catalog(tree).samples['s'].segments['seg']
+        label = view.labels.ink(artifact_id='new')
+        self.assertEqual(view.surface_volumes.zarr().artifact_id, 'render1')
+        with self.assertRaises(NotFoundError):
+            label.surface_volumes.zarr()
+        render = label.surface_volumes.zarr(include_superseded=True)
+        self.assertEqual(render.artifact_id, 'render2')
+        self.assertEqual(render.labels[label.id].id, label.id)
+
+        segment['data'].remove(named)
+        label = Catalog(tree).samples['s'].labels.ink(artifact_id='new')
+        with self.assertRaises(NotFoundError):
+            label.surface_volumes.zarr(include_superseded=True)
+
 
 class PublishedLabelMappingTests(unittest.TestCase):
     def test_volume_affine_is_visible_with_unresolved_surface_pixels(self):
