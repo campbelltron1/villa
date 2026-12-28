@@ -1,0 +1,22 @@
+diff --git a/lasagna/tests/test_cpu_pred_dt.py b/lasagna/tests/test_cpu_pred_dt.py
+index b5ea3106b..ba97b5aaa 100644
+--- a/lasagna/tests/test_cpu_pred_dt.py
++++ b/lasagna/tests/test_cpu_pred_dt.py
+@@ -200,7 +200,7 @@ def test_gpu_pred_dt_resume_rejects_old_partial_xy_only(tmp_path):
+ @pytest.mark.parametrize("extent, pred_y, stop", [
+     (61, 31, (32, 31, 29)),
+     (33, 17, (32, 17, 29)),
+-    (61, 30, (32, 30, 28)),  # Preserve the old mapping for approximate shapes.
++    (61, 30, None),  # 30 prediction cells cover only 15 of the 16 requested Y cells.
+ ])
+ def test_gpu_pred_dt_crop_bounds(tmp_path, monkeypatch, extent, pred_y, stop):
+     # A clipped stop can be unaligned (30) or silently miss a whole chunk (16).
+@@ -221,7 +221,7 @@ def test_gpu_pred_dt_crop_bounds(tmp_path, monkeypatch, extent, pred_y, stop):
+         raise ReachedSlab
+ 
+     monkeypatch.setattr(prep, "_compute_pred_dt_slab", check)
+-    with pytest.raises(ReachedSlab):
++    with pytest.raises(prep._PredDTIncompatible if stop is None else ReachedSlab):
+         prep.run_preprocess_3d(
+             input_path=base.path, base_ref=base.path, pred_dt_path=pred.path,
+             output_path=str(tmp_path/"out.zarr"), unet3d_checkpoint="unused.pt", device="cpu",
