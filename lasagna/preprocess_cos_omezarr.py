@@ -717,19 +717,11 @@ def _edt_writer_proc(out_path, out_level, work_list, overlap, pZ, pY, pX,
 					   cx0 - rx0:cx0 - rx0 + sx]
 		oyi_base = out_y0 + (cy0 - pred_y0) // scaledown
 		oxi_base = out_x0 + (cx0 - pred_x0) // scaledown
-		out_slices = []
-		for zl in range(0, sz, scaledown):
-			slc = center[zl]
-			if scaledown > 1:
-				oh = max(1, slc.shape[0] // scaledown)
-				ow = max(1, slc.shape[1] // scaledown)
-				slc = cv2.resize(slc, (ow, oh), interpolation=cv2.INTER_AREA)
-			out_slices.append(slc)
+		block = _downsample_pred_dt(center, scaledown)
 		_tw3 = time.monotonic()
 
 		# Write each chunk not stored yet
-		if out_slices:
-			block = np.stack(out_slices, axis=0)
+		if block.size:
 			ozi_start = out_z0 + (cz0 - pred_z0) // scaledown
 			oy_end = min(out_vol_shape[1], oyi_base + block.shape[1])
 			ox_end = min(out_vol_shape[2], oxi_base + block.shape[2])
@@ -797,8 +789,9 @@ def _pred_dt_marker(source, shape, level, scale, chunk, gpu):
 	# Do not embed private paths or signed URLs in published metadata.
 	location = source if is_remote(source) else str(Path(source).resolve())
 	backend = "cupy-main-u8" if gpu else "edt"
-	# CPU version 2 discarded distances in unstored fill chunks.
-	return dict(version=2 if gpu else 3, source=hashlib.sha256(location.encode()).hexdigest(),
+	# Version 2 dropped omitted fill chunks on CPU and stretched partial XY cells on GPU.
+	aligned_xy = all(n % scale == 0 for n in shape[1:])
+	return dict(version=2 if gpu and aligned_xy else 3, source=hashlib.sha256(location.encode()).hexdigest(),
 				shape=list(shape), level=level, scale=scale, chunk=chunk, backend=backend)
 
 

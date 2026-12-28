@@ -122,3 +122,44 @@ def test_backend_dispatch_and_guard(monkeypatch, tmp_path):
     for key, val in dict(backend="cupy", version=2, scale=1, source="other").items():
         with pytest.raises(ValueError, match="incompatible pred_dt"):
             prep._check_pred_dt_resume(tmp_path, {**marker, key: val})
+
+
+def test_gpu_pred_dt_writer_keeps_partial_cells(tmp_path):
+    from multiprocessing.shared_memory import SharedMemory
+    from queue import Queue
+    from threading import Event
+
+    # A core clipped at both XY edges, sampled at z=0 and z=2.
+    expected = np.arange(80, 104, dtype=np.uint8).reshape(2, 3, 4)
+    data = expected.repeat(2, 0).repeat(2, 1).repeat(2, 2)[:-1, :-1, :-1]
+    shape = data.shape
+    out = ZarrWriter.create(tmp_path / "1", shape=expected.shape, chunks=(2,)*3, dtype="uint8")
+    write_q, free_q = Queue(), Queue()
+    write_q.put((0, 0, shape))
+    write_q.put(None)
+    shm = SharedMemory(create=True, size=data.nbytes)
+    try:
+        shm.buf[:data.nbytes] = data.tobytes()
+        prep._edt_writer_proc(
+            tmp_path, 1, [(0, 3, 0, 5, 0, 7)], 48, *shape,
+            0, 0, 0, 0, 0, 0, 2, [shm.name], [shape], write_q, free_q, Event(),
+        )
+    finally:
+        shm.close()
+        shm.unlink()
+    assert free_q.get_nowait() == 0
+    np.testing.assert_array_equal(open_zarr(out.path)[:], expected)
+
+
+def test_gpu_pred_dt_resume_rejects_old_partial_xy_only(tmp_path):
+    import json
+
+    for shape in [(3, 5, 6), (3, 4, 7), (3, 4, 6)]:
+        marker = prep._pred_dt_marker("pred", shape, 1, 2, 8, True)
+        old = dict(marker, version=2)
+        (tmp_path / ".zattrs").write_text(json.dumps({"pred_dt_builder": old}))
+        if shape[1] % 2 or shape[2] % 2:
+            with pytest.raises(ValueError, match="incompatible pred_dt"):
+                prep._check_pred_dt_resume(tmp_path, marker)
+        else:
+            prep._check_pred_dt_resume(tmp_path, marker)
