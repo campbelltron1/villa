@@ -440,6 +440,11 @@ runner:
 lasagna-preprocess predict3d ... --devices all
 ```
 
+For `predict3d`, both `--cos-scaledown` (default 2) and `--scaledown`
+(default 4) must be positive powers of two. Use 1 for full resolution.
+Zero and negative factors used to select full resolution while recording
+the supplied value. Invalid factors now fail before any output is written.
+
 New packed Fiber and Lasagna `predict3d` uint8 arrays use lossless Delta3D
 (`vc-delta3d`, its `fast` preset) at every pyramid level. It is smaller but
 slower to write and read than Blosc/Zstd (`clevel=3`, byte shuffle), which

@@ -1238,6 +1238,38 @@ class PreprocessCosOmezarrTests(unittest.TestCase):
 			self.assertTrue(provenance["artifacts"])
 			return run
 
+	def test_predict3d_invalid_output_scale_preserves_completed_record(self):
+		with tempfile.TemporaryDirectory() as td:
+			root = Path(td)
+			record = root / "inference.json"
+			record.write_bytes(b'{"status":"completed"}')
+			args = [
+				"predict3d", "--input", str(root / "missing.zarr"),
+				"--output", str(root / "volume.zarr"),
+				"--unet-checkpoint", str(root / "missing.pt"),
+			]
+			for flag in ("--cos-scaledown", "--scaledown"):
+				for value in (0, -2, 3, 6):
+					with self.subTest(flag=flag, value=value), mock.patch("sys.stderr", new_callable=io.StringIO) as err:
+						with self.assertRaises(SystemExit) as exc:
+							cli_main(args + [flag, str(value)])
+						self.assertEqual(exc.exception.code, 2)
+						self.assertIn(f"{flag} must be a positive power of 2", err.getvalue())
+						self.assertEqual(record.read_bytes(), b'{"status":"completed"}')
+						self.assertEqual(list(root.iterdir()), [record])
+
+	def test_predict3d_invalid_output_scale_precedes_checkpoint_read(self):
+		for key in ("cos_scaledown", "scaledown"):
+			for value in (0, -2, 3, 6, 2.5):
+				with self.subTest(key=key, value=value), self.assertRaisesRegex(
+					ValueError, f"--{key.replace('_', '-')} must be a positive power of 2"
+				):
+					run_preprocess_3d(
+						input_path="missing.zarr", output_path="out.zarr",
+						unet3d_checkpoint="missing.pt", device="cpu", crop_xyzwhd=None,
+						tile_size=None, overlap=0, border=0, **{key: value},
+					)
+
 	def test_predict3d_cli_dispatch_preserves_legacy_args(self):
 		args = [
 			"predict3d",

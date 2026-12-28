@@ -1354,6 +1354,15 @@ def _calibrate_instance_norm(
 	print("[calibrate_norm] done")
 
 
+def _validate_predict3d_output_scales(cos_scaledown: int, scaledown: int) -> None:
+	# The cos/normal adapter emits full-resolution tiles. Both output
+	# factors must be realizable by repeated 2x pyramid steps.
+	for flag, value in (("--cos-scaledown", cos_scaledown), ("--scaledown", scaledown)):
+		factor = int(value)
+		if factor != value or factor < 1 or factor & (factor - 1):
+			raise ValueError(f"{flag} must be a positive power of 2, got {value}")
+
+
 def run_preprocess_3d(
 	*,
 	input_path: str,
@@ -1407,6 +1416,7 @@ def run_preprocess_3d(
 	pred_dt (if provided) is stored at cos_scaledown resolution with signed
 	distance encoding: outside=[80,127], inside=[128,175], no data=0.
 	"""
+	_validate_predict3d_output_scales(cos_scaledown, scaledown)
 	if tile_size is None:
 		_ckpt_meta = torch.load(unet3d_checkpoint, map_location="cpu", weights_only=False)
 		if not isinstance(_ckpt_meta, dict) or _ckpt_meta.get("patch_size") is None:
@@ -1503,8 +1513,8 @@ def run_preprocess_3d(
 	prefix = f"{json_stem}_" if json_stem else ""
 
 	# Output dimensions for each resolution
-	cos_sd = max(1, int(cos_scaledown))
-	other_sd = max(1, int(scaledown))
+	cos_sd = int(cos_scaledown)
+	other_sd = int(scaledown)
 
 	full_cos_z = _ds_end(sh[0], cos_sd)
 	full_cos_y = _ds_end(sh[1], cos_sd)
@@ -2663,8 +2673,8 @@ def main_predict3d(argv: list[str] | None = None) -> int:
 		help="Inference tile size (default: checkpoint patch_size).")
 	p.add_argument("--overlap", type=int, default=64, help="Tile overlap in voxels.")
 	p.add_argument("--border", type=int, default=16, help="Hard discard border at tile edges.")
-	p.add_argument("--cos-scaledown", type=int, default=2, help="Downsample factor for cos channel.")
-	p.add_argument("--scaledown", type=int, default=4, help="Downsample factor for other channels.")
+	p.add_argument("--cos-scaledown", type=int, default=2, help="Downsample factor for cos channel (positive power of 2).")
+	p.add_argument("--scaledown", type=int, default=4, help="Downsample factor for other channels (positive power of 2).")
 	p.add_argument("--source-to-base", type=float, default=1.0,
 		help="Source volume to base (VC3D) coordinate factor.")
 	p.add_argument("--crop", "--crop-xyzwhd", dest="crop_xyzwhd", type=int, nargs=6, default=None,
@@ -2724,6 +2734,10 @@ def main_predict3d(argv: list[str] | None = None) -> int:
 		help="Private manager context JSON used to author portable inference.json.",
 	)
 	args = p.parse_args(argv)
+	try:
+		_validate_predict3d_output_scales(args.cos_scaledown, args.scaledown)
+	except ValueError as exc:
+		p.error(str(exc))
 	if int(args.input_connections) <= 0:
 		p.error("--input-connections must be a positive integer")
 	if int(args.read_ahead_tiles) <= 0:
