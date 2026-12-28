@@ -440,6 +440,10 @@ path expects the prediction to be registered to the base volume at the same
 resolution or at a power-of-two pyramid level no coarser than the output.
 Start a fresh output when changing the prediction, checkpoint or EDT backend.
 Nonempty unmarked or incompatible distance stores cannot be resumed safely.
+For compact output built with CuPy, start a new output path if the old
+`pred_dt_builder` lacks `"missing_chunks": "fill"`. Earlier builds could pack
+zeros for omitted prediction chunks. Recomputing the distance channel in
+staging leaves those packed chunks unchanged.
 
 Whole-volume predict3d can use every visible CUDA device through the shared
 runner:

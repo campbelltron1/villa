@@ -140,3 +140,32 @@ def test_resume_distinguishes_uint8_and_boolean_gpu_masks(tmp_path):
         attrs.write_text(json.dumps({"pred_dt_builder": current}))
         prep._check_pred_dt_resume(tmp_path, current)
     assert (cpu["backend"], cpu["version"]) == ("edt", 3)
+
+
+@pytest.mark.parametrize("compact,gpu", [(True, True), (True, False), (False, True)])
+def test_pred_dt_resume_before_sparse_gpu_fix(tmp_path, monkeypatch, compact, gpu):
+    from vc_reader.reader import create_group
+
+    base = ZarrWriter.create(tmp_path / "base", shape=(64,)*3, chunks=(8,)*3, dtype="uint8")
+    pred = ZarrWriter.create(tmp_path / "pred", shape=(32,)*3, chunks=(8,)*3, dtype="uint8")
+    dst = tmp_path / ("out.zarr" if compact else "out.lasagna.json")
+    store = dst if compact else tmp_path / "out_pred_dt.ome.zarr"
+    marker = prep._pred_dt_marker(pred.path, pred.shape, 1, 1, 8, gpu)
+    create_group(store).attrs["pred_dt_builder"] = marker
+    monkeypatch.setattr(prep, "_pred_dt_gpu", lambda device: gpu)
+
+    class ReachedOutput(Exception):
+        pass
+
+    def stop():
+        raise ReachedOutput
+
+    # Only a packed GPU store can retain zeros after staging is recomputed.
+    with pytest.raises(prep._PredDTIncompatible if compact and gpu else ReachedOutput):
+        prep.run_preprocess_3d(
+            input_path=base.path, base_ref=base.path, pred_dt_path=pred.path,
+            output_path=str(dst), output_format="compact" if compact else "legacy",
+            unet3d_checkpoint="unused.pt", device="cpu", tile_size=8, overlap=0,
+            crop_xyzwhd=None, border=0, cos_scaledown=2, scaledown=2, ome_chunk=8, on_output_start=stop,
+        )
+    assert create_group(store).attrs["pred_dt_builder"] == marker

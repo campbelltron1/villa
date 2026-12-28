@@ -1759,11 +1759,14 @@ def run_preprocess_3d(
 
 	if dt_omezarr_path:
 		dt_marker = _pred_dt_marker(pred_dt_path, _pred_shape, cos_level, pred_per_cos, oc, pred_gpu)
-		dt_stores = [dt_omezarr_path]
+		dt_stores = [(dt_omezarr_path, dt_marker)]
 		if output_format == "compact":
-			dt_stores.append(output_path)
-		for store in dt_stores:
-			_check_pred_dt_resume(store, dt_marker)
+			# Rebuilding staging cannot replace zeros already packed by the old
+			# GPU planner for omitted input chunks. Legacy gaps can be filled.
+			packed_marker = {**dt_marker, "missing_chunks": "fill"} if pred_gpu else dt_marker
+			dt_stores.append((output_path, packed_marker))
+		for store, marker in dt_stores:
+			_check_pred_dt_resume(store, marker)
 
 	predict_adapter = LasagnaCosPredict3DAdapter(
 		checkpoint=unet3d_checkpoint,
@@ -1907,10 +1910,10 @@ def run_preprocess_3d(
 		dt_lv_arr = output_groups["pred_dt"][str(cos_level)] if dt_omezarr_path else None
 
 	if dt_omezarr_path:
-		for store in dt_stores:
+		for store, marker in dt_stores:
 			attrs = create_group(store).attrs
-			if attrs.get("pred_dt_builder") != dt_marker:
-				attrs["pred_dt_builder"] = dt_marker
+			if attrs.get("pred_dt_builder") != marker:
+				attrs["pred_dt_builder"] = marker
 
 	# Resume is handled per-chunk: _is_tile_done skips tiles whose output
 	# chunks exist, and the flush skips writing existing chunks.
