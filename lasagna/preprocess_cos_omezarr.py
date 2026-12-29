@@ -180,6 +180,10 @@ def _grad_mag_factor_from_input_sd(input_sd: int) -> float:
 CONV3D_2D_KERNELS_MARKER = "conv3d_2d_kernels"
 
 
+class _CooperativeCalibrationError(ValueError):
+	"""The requested calibration cannot start under cooperative inference."""
+
+
 class _MPSResumeRequired(ValueError):
 	def __init__(self):
 		super().__init__(
@@ -1432,6 +1436,15 @@ def run_preprocess_3d(
 	if int(prefetch_tiles_per_gpu) <= 0 or int(input_io_threads) <= 0:
 		raise ValueError("prefetch_tiles_per_gpu and input_io_threads must be > 0")
 
+	from lasagna.cooperative_inference import enabled as cooperative_enabled
+	resolved_devices = resolve_inference_devices(device=device, devices=devices, auto_mps=True)
+	torch_device = resolved_devices[0]
+	cooperative = cooperative_enabled(resolved_devices)
+	if cooperative and calibrate_norm:
+		raise _CooperativeCalibrationError(
+			"norm calibration is not supported during cooperative volume inference; calibrate the checkpoint first"
+		)
+
 	from lasagna.compact_zarr import CompactOutputAdapter, resolve_output
 	output_location, output_format = resolve_output(output_path, output_format)
 	output_path = str(output_location)
@@ -1482,9 +1495,6 @@ def run_preprocess_3d(
 			f"empty crop: x=[{x0},{x1}) y=[{y0},{y1}) z=[{z0},{z1}) in shape={sh}\n"
 			f"  base crop={crop_xyzwhd} → input crop={crop_input} (input_sd={input_sd})"
 		)
-
-	resolved_devices = resolve_inference_devices(device=device, devices=devices, auto_mps=True)
-	torch_device = resolved_devices[0]
 
 	print(
 		f"[predict3d] input={input_path} shape={sh} input_sd={input_sd}\n"
@@ -1783,10 +1793,7 @@ def run_preprocess_3d(
 	# calibration, when requested, is transferred as an explicit CPU state dict.
 	model = None
 	calibrated_state = None
-	from lasagna.cooperative_inference import enabled as cooperative_enabled
-	if cooperative_enabled(resolved_devices) and calibrate_norm:
-		raise ValueError("norm calibration is not supported during cooperative volume inference; calibrate the checkpoint first")
-	if (len(resolved_devices) == 1 and not cooperative_enabled(resolved_devices)) or calibrate_norm:
+	if (len(resolved_devices) == 1 and not cooperative) or calibrate_norm:
 		model = predict_adapter.load_model(device=torch_device)
 	if calibrate_norm:
 		_calibrate_instance_norm(
@@ -2889,7 +2896,8 @@ def main_predict3d(argv: list[str] | None = None) -> int:
 			provenance, path=provenance_path, status="completed",
 			manifest_path=output_manifest,
 		)
-	except _MPSResumeRequired:
+	except (_MPSResumeRequired, _CooperativeCalibrationError):
+		# A rejected request must not replace an earlier run's inference.json.
 		raise
 	except BaseException as error:
 		if input_level is not None:

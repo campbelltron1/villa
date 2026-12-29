@@ -1146,6 +1146,61 @@ class PreprocessCosOmezarrTests(unittest.TestCase):
 			with self.assertRaises(ValueError):
 				kernels_used(legacy)
 
+	def test_predict3d_cooperative_calibration_preserves_output(self):
+		with tempfile.TemporaryDirectory() as td, mock.patch("gpu_pause.gpu_pause_context", return_value=None) as pause, \
+				mock.patch.dict(os.environ, LASAGNA_COOPERATIVE="1"), \
+				mock.patch.object(torch.cuda, "is_available", return_value=True), \
+				mock.patch.object(torch.cuda, "device_count", return_value=2):
+			root = Path(td)
+			source = _write_zarr_array(root / "input.zarr", (8, 8, 8))
+			checkpoint = root / "fixture.pt"
+			torch.save({"patch_size": 8}, checkpoint)
+			for layout, name, devices in (
+				("compact", "volume.zarr", []),
+				("legacy", "volume.lasagna.json", ["--devices", "all"]),
+			):
+				with self.subTest(layout=layout):
+					bundle = root / layout
+					bundle.mkdir()
+					record = bundle / "inference.json"
+					original = b'{"status":"completed"}'
+					record.write_bytes(original)
+					with self.assertRaisesRegex(ValueError, "norm calibration is not supported"):
+						cli_main([
+							"predict3d", "--input", str(source), "--base-ref", str(source),
+							"--output", str(bundle / name), "--output-format", layout,
+							"--unet-checkpoint", str(checkpoint), "--calibrate-norm",
+							"--overlap", "0", "--border", "0", "--ome-chunk", "4",
+							"--input-io-threads", "1", "--input-cache-gib", "0", *devices,
+						])
+					self.assertEqual(record.read_bytes(), original)
+					self.assertEqual(list(bundle.iterdir()), [record])
+					pause.assert_not_called()
+
+	def test_predict3d_cooperative_calibration_device_selection(self):
+		class InputOpened(Exception):
+			pass
+
+		with mock.patch.object(torch.cuda, "is_available", return_value=True), \
+				mock.patch.object(torch.cuda, "device_count", return_value=2), \
+				mock.patch.object(preprocess_wrapper, "InputLevel", side_effect=InputOpened):
+			for managed, device, calibrate, rejected in (
+				("1", "cuda:0", True, True),
+				("1", "cpu", True, False),
+				("0", "cuda:0", True, False),
+				("1", "cuda:0", False, False),
+			):
+				with self.subTest(managed=managed, device=device, calibrate=calibrate), \
+						mock.patch.dict(os.environ, LASAGNA_COOPERATIVE=managed):
+					error = ValueError if rejected else InputOpened
+					message = "norm calibration is not supported" if rejected else ""
+					with self.assertRaisesRegex(error, message):
+						preprocess_wrapper.run_preprocess_3d(
+							input_path="in.zarr", output_path="out.zarr", unet3d_checkpoint="model.pt",
+							device=device, crop_xyzwhd=None, tile_size=8, overlap=0, border=0,
+							calibrate_norm=calibrate,
+						)
+
 	def test_predict3d_rejected_device_resume_preserves_completed_bundle(self):
 		from lasagna.inference_provenance import validate_portable_bundle
 
