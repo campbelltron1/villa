@@ -12,6 +12,7 @@ sparse volumes' empty regions apart without reading them.
 from __future__ import annotations
 
 from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import ExitStack
 import math
 import os
 import threading
@@ -79,46 +80,54 @@ class InputLevel:
         self.cache_max_bytes = None if cache_max_bytes is None else int(cache_max_bytes)
         self.connections = int(connections)
         self.read_ahead_tiles = int(read_ahead_tiles)
-        self.reader = ZarrReader.open(
-            self.location,
-            cache_dir=self.cache_dir,
-            cache_max_bytes=self.cache_max_bytes,
-            memory_cache=memory_cache,
-            threads=threads,
-            connections=self.connections,
-            auth=auth,
-        )
-        self.shape = tuple(int(v) for v in self.reader.shape)
-        self.chunks = tuple(int(v) for v in self.reader.chunks)
-        if len(self.shape) != 3 or len(self.chunks) != 3 or any(v <= 0 for v in (*self.shape, *self.chunks)):
-            raise ValueError(
-                f"tiled inference input must be a 3-D array with positive chunks, "
-                f"got shape={self.shape} chunks={self.chunks}: {self.location}"
+
+        # __exit__ only runs if construction succeeds. Until then, unwind each
+        # resource as soon as setup fails, even if the caller keeps the traceback.
+        with ExitStack() as cleanup:
+            self.reader = ZarrReader.open(
+                self.location,
+                cache_dir=self.cache_dir,
+                cache_max_bytes=self.cache_max_bytes,
+                memory_cache=memory_cache,
+                threads=threads,
+                connections=self.connections,
+                auth=auth,
             )
-        # Listing needs the same credentials as reading on S3; a local directory lists
-        # anonymously; a plain HTTP server cannot be listed (handled in region_has_chunks).
-        self._inventory_auth = auth if self.location.startswith("s3://") else None
-        self._listable: bool | None = None
-        self._inventory: Future[frozenset[tuple[int, int, int]]] | None = None
-        self._lock = threading.RLock()
-        self._closed = False
-        self._final_stats: dict[str, Any] | None = None
-        self._stats = {
-            "requested_regions": 0, "materialized_regions": 0,
-            "listed_chunks": 0, "missing_chunks": 0,
-        }
-        self._started_at = time.monotonic()
-        self._list_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="input-level-list")
-        self._read_pool = ThreadPoolExecutor(
-            max_workers=self.connections, thread_name_prefix="input-level-read",
-        )
-        print(
-            f"[input] level={self.level} location={self.location} shape={self.shape} "
-            f"chunks={self.chunks} remote={self.remote} cache_dir={self.cache_dir} "
-            f"cache_max_bytes={self.cache_max_bytes} read_ahead_tiles={self.read_ahead_tiles} "
-            f"connections={self.connections}",
-            flush=True,
-        )
+            cleanup.callback(self.reader.close)
+            self.shape = tuple(int(v) for v in self.reader.shape)
+            self.chunks = tuple(int(v) for v in self.reader.chunks)
+            if len(self.shape) != 3 or len(self.chunks) != 3 or any(v <= 0 for v in (*self.shape, *self.chunks)):
+                raise ValueError(
+                    f"tiled inference input must be a 3-D array with positive chunks, "
+                    f"got shape={self.shape} chunks={self.chunks}: {self.location}"
+                )
+            # Listing needs the same credentials as reading on S3; a local directory lists
+            # anonymously; a plain HTTP server cannot be listed (handled in region_has_chunks).
+            self._inventory_auth = auth if self.location.startswith("s3://") else None
+            self._listable: bool | None = None
+            self._inventory: Future[frozenset[tuple[int, int, int]]] | None = None
+            self._lock = threading.RLock()
+            self._closed = False
+            self._final_stats: dict[str, Any] | None = None
+            self._stats = {
+                "requested_regions": 0, "materialized_regions": 0,
+                "listed_chunks": 0, "missing_chunks": 0,
+            }
+            self._started_at = time.monotonic()
+            self._list_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="input-level-list")
+            cleanup.callback(self._list_pool.shutdown)
+            self._read_pool = ThreadPoolExecutor(
+                max_workers=self.connections, thread_name_prefix="input-level-read",
+            )
+            cleanup.callback(self._read_pool.shutdown)
+            print(
+                f"[input] level={self.level} location={self.location} shape={self.shape} "
+                f"chunks={self.chunks} remote={self.remote} cache_dir={self.cache_dir} "
+                f"cache_max_bytes={self.cache_max_bytes} read_ahead_tiles={self.read_ahead_tiles} "
+                f"connections={self.connections}",
+                flush=True,
+            )
+            cleanup.pop_all()
 
     def __enter__(self) -> "InputLevel":
         return self

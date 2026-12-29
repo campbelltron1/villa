@@ -3,11 +3,13 @@ from __future__ import annotations
 from functools import partial
 import http.server
 import threading
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
 from vc_reader.reader import ZarrWriter
 
+from lasagna import input_level
 from lasagna.input_level import InputLevel, split_level_location
 
 
@@ -109,3 +111,28 @@ def test_rejects_non_3d_input(tmp_path):
     ZarrWriter.create(tmp_path / "flat.zarr", shape=(8, 8), chunks=(4, 4), dtype="|u1", compressor=None)
     with pytest.raises(ValueError, match="3-D"):
         InputLevel(tmp_path / "flat.zarr")
+
+
+def test_invalid_shape_closes_reader(monkeypatch):
+    reader = Mock(shape=(8, 8), chunks=(4, 4))
+    monkeypatch.setattr(input_level.ZarrReader, "open", Mock(return_value=reader))
+
+    with pytest.raises(ValueError, match="3-D") as error:
+        InputLevel("flat.zarr")
+
+    # The exception still holds the constructor frame and its partially built level.
+    assert error.traceback
+    reader.close.assert_called_once_with()
+
+
+def test_interrupted_pool_setup_releases_list_pool_and_reader(monkeypatch):
+    reader = Mock(shape=(8, 8, 8), chunks=(4, 4, 4))
+    listing = Mock()
+    monkeypatch.setattr(input_level.ZarrReader, "open", Mock(return_value=reader))
+    monkeypatch.setattr(input_level, "ThreadPoolExecutor", Mock(side_effect=[listing, KeyboardInterrupt]))
+
+    with pytest.raises(KeyboardInterrupt):
+        InputLevel("volume.zarr")
+
+    listing.shutdown.assert_called_once()
+    reader.close.assert_called_once_with()
