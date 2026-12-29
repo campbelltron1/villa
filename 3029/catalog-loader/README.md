@@ -65,3 +65,24 @@ Both cases should restore the segment. `stale B after 304` means the reader
 sent A's tag while it had B on disk and kept the wrong catalog. By default
 the script reports that outcome and exits successfully. Add `--strict` to
 make it exit with status 1 if the segment is still missing.
+
+### Check a cache left by an earlier reader
+
+A reader that drops obsolete tags on new downloads can still inherit B on
+disk with A's tag. Run the upgrade check independently of the download check.
+
+```sh
+python3 revalidate.py --legacy --strict /path/to/villa/vc_reader/tests/fixtures/training/catalog.json
+```
+
+The probe seeds two expired temporary caches. Both contain B. One has A's
+tag and the control has no tag. A malformed response must warn and leave
+the cached files untouched. The next ordinary load can restore A with an
+unconditional GET. Sending A's tag instead gets a 304 and leaves B on disk.
+The probe also checks that a subsequent refresh sends A's tag, the 304
+keeps the file in place and fresh reads make no requests.
+
+The control must always recover. Omit `--strict` to report a stale legacy
+cache without failing the command. If your reader shows this problem, pass
+a new, empty `cache_dir` to `Catalog.load` while online and reuse that
+directory after a successful download. The probe never edits your cache.

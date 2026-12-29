@@ -131,10 +131,45 @@ def replacement_cycle(original, replacement, tag, cache):
         return restored, requests[-1]
 
 
+def legacy_cycle(original, replacement, cache, tag):
+    # Start with the on-disk state left by an earlier reader. A malformed 200
+    # exercises fallback even if the transport retries interrupted transfers.
+    responses = [(b"{", None, False), (original, A, False), (original, A, False)]
+    with serve(responses, omit_304_etag=True) as (url, requests):
+        body = Catalog.cache_file(url, cache_dir=cache)
+        body.parent.mkdir(parents=True, exist_ok=True)
+        body.write_bytes(replacement)
+        info = Path(str(body) + ".info.json")
+        info.write_text(json.dumps(dict(source=url, checked_at=0, etag=tag)))
+        before, metadata = version(body), info.read_bytes()
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            assert not load(url, cache)
+        assert len(caught) == 1 and issubclass(caught[0].category, UserWarning), caught
+        assert version(body) == before and body.read_bytes() == replacement
+        assert info.read_bytes() == metadata and len(requests) == 1
+
+        # The failed read must leave the cache expired. A successful recovery
+        # must restore both the segment and conditional requests.
+        restored = load(url, cache)
+        assert requests == ([None, None] if restored else [A, A])
+        assert restored or tag == A
+        assert body.read_bytes() == (original if restored else replacement)
+        assert json.loads(info.read_bytes())["checked_at"] > 0
+        assert load(url, cache) == restored and len(requests) == 2
+        current = version(body)
+        assert load(url, cache, refresh=True) == restored
+        assert requests[-1] == A and len(requests) == 3
+        assert version(body) == current and json.loads(info.read_bytes())["etag"] == A
+        assert load(url, cache) == restored and len(requests) == 3
+        return restored
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("fixture", type=Path, help="vc_reader/tests/fixtures/training/catalog.json")
     parser.add_argument("--strict", action="store_true", help="fail if B stays cached after A returns")
+    parser.add_argument("--legacy", action="store_true", help="only test recovery from a mismatched cache")
     args = parser.parse_args()
     if not __debug__:
         parser.error("run without -O so the checks execute")
@@ -145,6 +180,14 @@ def main():
     with tempfile.TemporaryDirectory() as directory, warnings.catch_warnings():
         warnings.simplefilter("error")
         root = Path(directory)
+        if args.legacy:
+            restored = legacy_cycle(original, replacement, root / "legacy", A)
+            legacy_cycle(original, replacement, root / "control", "")
+            print("Legacy cache:", "restored A" if restored else "stale B after 304")
+            print("Control without old tag: restored A")
+            if args.strict and not restored:
+                raise SystemExit("The legacy cache still lacks segment " + SEGMENT)
+            return
         print("Partial 200, then 304:", interrupted(original, replacement, root / "partial"))
         for case, tag in (("Tagged", B), ("Untagged", None)):
             restored, sent = replacement_cycle(original, replacement, tag, root / case.lower())
