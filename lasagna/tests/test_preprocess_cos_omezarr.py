@@ -1394,6 +1394,60 @@ class PreprocessCosOmezarrTests(unittest.TestCase):
 
 		self.assertIsNone(_predict3d_tile_eta(progress))
 
+	def test_predict3d_releases_pause_on_failure(self):
+		from lasagna.compact_zarr import CompactOutputAdapter
+
+		class Pause:
+			def __enter__(self):
+				events.append("enter")
+
+			def __exit__(self, exc_type, exc, tb):
+				events.append(exc)
+
+		with tempfile.TemporaryDirectory() as td:
+			root = Path(td)
+			source = _write_zarr_array(root / "input.zarr", (8, 8, 8))
+			for phase, layout, owned in (
+				("load", "legacy", True),
+				("calibrate", "compact", True),
+				("distance", "compact", True),
+				("distance", "legacy", False),
+				("tiles", "legacy", True),
+				("pyramid", "compact", False),
+				("pyramid", "legacy", True),
+			):
+				events = []
+				with self.subTest(phase=phase, layout=layout), InputLevel(source) as level, \
+					 mock.patch.object(level, "close", wraps=level.close) as close, \
+					 mock.patch.object(preprocess_wrapper, "InputLevel", return_value=level), \
+					 mock.patch("gpu_pause.gpu_pause_context", Pause), \
+					 mock.patch.object(LasagnaCosPredict3DAdapter, "load_model") as load, \
+					 mock.patch.object(preprocess_wrapper, "_calibrate_instance_norm") as calibrate, \
+					 mock.patch.object(preprocess_wrapper, "_compute_pred_dt_slab") as distance, \
+					 mock.patch.object(preprocess_wrapper, "run_tiled_inference_3d") as tiles, \
+					 mock.patch.object(CompactOutputAdapter, "build_pyramids") as compact, \
+					 mock.patch.object(preprocess_wrapper, "build_product_omezarr_pyramids") as legacy:
+					pyramid = compact if layout == "compact" else legacy
+					error = KeyboardInterrupt() if phase == "calibrate" else _StopAfterManifest()
+					stages = {
+						"load": load, "calibrate": calibrate, "distance": distance,
+						"tiles": tiles, "pyramid": pyramid,
+					}
+					stages[phase].side_effect = error
+					name = "vol.zarr" if layout == "compact" else "vol.lasagna.json"
+					with self.assertRaises(type(error)) as caught:
+						run_preprocess_3d(
+							input_path=str(source), input_level=None if owned else level, base_ref=str(source),
+							output_path=str(root / phase / name), output_format=layout,
+							unet3d_checkpoint="unused.pt", device="cpu", crop_xyzwhd=None,
+							tile_size=8, overlap=0, border=0, cos_scaledown=1, scaledown=2,
+							n_levels=3, ome_chunk=4, calibrate_norm=phase == "calibrate",
+							pred_dt_path=str(source) if phase == "distance" else None,
+						)
+					self.assertIs(caught.exception, error)
+					self.assertEqual(events, ["enter", error])
+					self.assertEqual(close.call_count, int(owned))
+
 	def test_predict3d_status_reports_finalized_z_after_band_flush(self):
 		with tempfile.TemporaryDirectory() as td:
 			root = Path(td)

@@ -7,6 +7,7 @@ del _os
 import argparse
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import ExitStack
 import json
 import math
 import os
@@ -1773,150 +1774,145 @@ def run_preprocess_3d(
 
 	_t_total_start = time.time()
 
-	# --- Pause training if running (free GPU) ---
-	from gpu_pause import gpu_pause_context
-	_gpu_ctx = gpu_pause_context()
-	if _gpu_ctx is not None:
-		_gpu_ctx.__enter__()
+	# Keep training paused through pyramid construction. Release the model
+	# and any input we opened as soon as tiled inference finishes.
+	with ExitStack() as pause:
+		model = None
+		try:
+			from gpu_pause import gpu_pause_context
+			gpu_ctx = gpu_pause_context()
+			if gpu_ctx is not None:
+				pause.enter_context(gpu_ctx)
 
-	# Serial owns a loaded model. Multi-GPU workers construct their own model;
-	# calibration, when requested, is transferred as an explicit CPU state dict.
-	model = None
-	calibrated_state = None
-	from lasagna.cooperative_inference import enabled as cooperative_enabled
-	if cooperative_enabled(resolved_devices) and calibrate_norm:
-		raise ValueError("norm calibration is not supported during cooperative volume inference; calibrate the checkpoint first")
-	if (len(resolved_devices) == 1 and not cooperative_enabled(resolved_devices)) or calibrate_norm:
-		model = predict_adapter.load_model(device=torch_device)
-	if calibrate_norm:
-		_calibrate_instance_norm(
-			model, a_in, crop_slices=(z0, z1, y0, y1, x0, x1),
-			device=torch_device, tile_size=tile_size,
-		)
-		if len(resolved_devices) > 1:
-			predict_adapter.calibrated_instance_norm = True
-			model.to("cpu")
-			calibrated_state = {key: value.detach().cpu().clone() for key, value in model.state_dict().items()}
-			del model
-			model = None
-			torch.cuda.empty_cache()
+			# Serial owns a loaded model. Multi-GPU workers construct their own model;
+			# calibration, when requested, is transferred as an explicit CPU state dict.
+			calibrated_state = None
+			from lasagna.cooperative_inference import enabled as cooperative_enabled
+			if cooperative_enabled(resolved_devices) and calibrate_norm:
+				raise ValueError("norm calibration is not supported during cooperative volume inference; calibrate the checkpoint first")
+			if (len(resolved_devices) == 1 and not cooperative_enabled(resolved_devices)) or calibrate_norm:
+				model = predict_adapter.load_model(device=torch_device)
+			if calibrate_norm:
+				_calibrate_instance_norm(
+					model, a_in, crop_slices=(z0, z1, y0, y1, x0, x1),
+					device=torch_device, tile_size=tile_size,
+				)
+				if len(resolved_devices) > 1:
+					predict_adapter.calibrated_instance_norm = True
+					model.to("cpu")
+					calibrated_state = {key: value.detach().cpu().clone() for key, value in model.state_dict().items()}
+					model = None
+					torch.cuda.empty_cache()
 
-	# The neural path is owned entirely by the shared multi-scale runner.  The
-	# prediction distance transform remains an independent external-source stage.
-	_progress = {
-		"t0": time.time(),
-		"finalized_base_z": min(
-			cos_oz0 * effective_cos_sd,
-			other_oz0 * effective_other_sd,
-		),
-		"finalized_base_z_total": min(
-			int(base_shape_zyx[0]),
-			cos_oz1 * effective_cos_sd,
-			other_oz1 * effective_other_sd,
-		),
-	}
-	def compute_external_distance_transform():
-		if pred_dt_zarr is None or dt_lv_arr is None:
-			return
-		base_z0 = cos_oz0 * effective_cos_sd
-		base_z1 = cos_oz1 * effective_cos_sd
-		if crop_xyzwhd is not None:
-			pdt_y0, pdt_y1 = y0 * input_sd // pred_sd, (y0 + ny) * input_sd // pred_sd
-			pdt_x0, pdt_x1 = x0 * input_sd // pred_sd, (x0 + nx_dim) * input_sd // pred_sd
-		else:
-			pdt_y0, pdt_y1 = 0, int(pred_dt_zarr.shape[1])
-			pdt_x0, pdt_x1 = 0, int(pred_dt_zarr.shape[2])
-		_compute_pred_dt_slab(
-			pred_zarr=pred_dt_zarr,
-			pred_path=pred_dt_path,
-			output_level_arr=dt_lv_arr,
-			output_omezarr_path=dt_omezarr_path,
-			output_level_key=str(cos_level),
-			pred_z0=base_z0 // pred_sd,
-			pred_z1=min(base_z1 // pred_sd, int(pred_dt_zarr.shape[0])),
-			pred_y0=pdt_y0,
-			pred_y1=pdt_y1,
-			pred_x0=pdt_x0,
-			pred_x1=pdt_x1,
-			out_z0=cos_oz0,
-			out_y0=cos_oy0,
-			out_x0=cos_ox0,
-			scaledown=pred_per_cos,
-			ome_chunk=oc,
-			n_levels=n_levels,
-			progress=_progress,
-		)
-	# Packed publication needs every channel ready; legacy retains its original
-	# neural inference -> external distance transform -> pyramid ordering.
-	if output_format == "compact":
-		compute_external_distance_transform()
-	_t_inference_start = time.time()
-	try:
-		run_tiled_inference_3d(
-			model,
-			a_in,
-			crop_slices=(z0, z1, y0, y1, x0, x1),
-			device=torch_device,
-			model_adapter=predict_adapter,
-			output_adapter=output_adapter,
-			products=predict_adapter.model_output_products,
-			output_regions_zyx=output_regions,
-			full_output_shapes_zyx=output_shapes,
-			output_scaledown_base={
-				cos_product.name: effective_cos_sd,
-				normal_product.name: effective_other_sd,
-			},
-			tile_size=tile_size,
-			overlap=overlap,
-			border=border,
-			tmp_dir=out_dir,
-			progress=_progress,
-			temp_prefix=prefix,
-			devices=resolved_devices,
-			model_state=calibrated_state,
-			prefetch_workers=int(prefetch_workers),
-			slots_per_gpu=int(slots_per_gpu),
-			flush_workers=int(flush_workers),
-			prefetch_tiles_per_gpu=int(prefetch_tiles_per_gpu),
-			profile_pipeline=bool(profile_pipeline),
-			product_accumulator_dtype=str(product_accumulator_dtype),
-			accumulator_workers=int(accumulator_workers),
-			input_level=input_level,
-		)
-	except BaseException:
-		if _gpu_ctx is not None:
-			_gpu_ctx.__exit__(*sys.exc_info())
-			_gpu_ctx = None
-		raise
-	finally:
-		del model
-		if torch_device.type == "cuda":
-			torch.cuda.empty_cache()
-		if owned_input_level:
-			input_level.close()
-
-
-	if output_format == "legacy":
-		compute_external_distance_transform()
-	print("[predict3d] building OME-Zarr pyramids ...", flush=True)
-	if output_format == "compact":
-		output_adapter.build_pyramids(workers=os.cpu_count() or 1)
-	else:
-		build_product_omezarr_pyramids(
-			products=predict_adapter.output_products,
-			n_levels=n_levels,
-			ome_chunk=oc,
-			crop_zyx_by_product={
-				cos_product.name: (cos_oz0, cos_oy0, cos_ox0, cos_oz1, cos_oy1, cos_ox1),
-				normal_product.name: (other_oz0, other_oy0, other_ox0, other_oz1, other_oy1, other_ox1),
-				**(
-					{predict_adapter.pred_dt_product.name: (cos_oz0, cos_oy0, cos_ox0, cos_oz1, cos_oy1, cos_ox1)}
-					if predict_adapter.pred_dt_product is not None else {}
+			# The neural path is owned entirely by the shared multi-scale runner.  The
+			# prediction distance transform remains an independent external-source stage.
+			_progress = {
+				"t0": time.time(),
+				"finalized_base_z": min(
+					cos_oz0 * effective_cos_sd,
+					other_oz0 * effective_other_sd,
 				),
-			},
-		)
-	if _gpu_ctx is not None:
-		_gpu_ctx.__exit__(None, None, None)
+				"finalized_base_z_total": min(
+					int(base_shape_zyx[0]),
+					cos_oz1 * effective_cos_sd,
+					other_oz1 * effective_other_sd,
+				),
+			}
+			def compute_external_distance_transform():
+				if pred_dt_zarr is None or dt_lv_arr is None:
+					return
+				base_z0 = cos_oz0 * effective_cos_sd
+				base_z1 = cos_oz1 * effective_cos_sd
+				if crop_xyzwhd is not None:
+					pdt_y0, pdt_y1 = y0 * input_sd // pred_sd, (y0 + ny) * input_sd // pred_sd
+					pdt_x0, pdt_x1 = x0 * input_sd // pred_sd, (x0 + nx_dim) * input_sd // pred_sd
+				else:
+					pdt_y0, pdt_y1 = 0, int(pred_dt_zarr.shape[1])
+					pdt_x0, pdt_x1 = 0, int(pred_dt_zarr.shape[2])
+				_compute_pred_dt_slab(
+					pred_zarr=pred_dt_zarr,
+					pred_path=pred_dt_path,
+					output_level_arr=dt_lv_arr,
+					output_omezarr_path=dt_omezarr_path,
+					output_level_key=str(cos_level),
+					pred_z0=base_z0 // pred_sd,
+					pred_z1=min(base_z1 // pred_sd, int(pred_dt_zarr.shape[0])),
+					pred_y0=pdt_y0,
+					pred_y1=pdt_y1,
+					pred_x0=pdt_x0,
+					pred_x1=pdt_x1,
+					out_z0=cos_oz0,
+					out_y0=cos_oy0,
+					out_x0=cos_ox0,
+					scaledown=pred_per_cos,
+					ome_chunk=oc,
+					n_levels=n_levels,
+					progress=_progress,
+				)
+			# Packed publication needs every channel ready; legacy retains its original
+			# neural inference -> external distance transform -> pyramid ordering.
+			if output_format == "compact":
+				compute_external_distance_transform()
+			_t_inference_start = time.time()
+			run_tiled_inference_3d(
+				model,
+				a_in,
+				crop_slices=(z0, z1, y0, y1, x0, x1),
+				device=torch_device,
+				model_adapter=predict_adapter,
+				output_adapter=output_adapter,
+				products=predict_adapter.model_output_products,
+				output_regions_zyx=output_regions,
+				full_output_shapes_zyx=output_shapes,
+				output_scaledown_base={
+					cos_product.name: effective_cos_sd,
+					normal_product.name: effective_other_sd,
+				},
+				tile_size=tile_size,
+				overlap=overlap,
+				border=border,
+				tmp_dir=out_dir,
+				progress=_progress,
+				temp_prefix=prefix,
+				devices=resolved_devices,
+				model_state=calibrated_state,
+				prefetch_workers=int(prefetch_workers),
+				slots_per_gpu=int(slots_per_gpu),
+				flush_workers=int(flush_workers),
+				prefetch_tiles_per_gpu=int(prefetch_tiles_per_gpu),
+				profile_pipeline=bool(profile_pipeline),
+				product_accumulator_dtype=str(product_accumulator_dtype),
+				accumulator_workers=int(accumulator_workers),
+				input_level=input_level,
+			)
+		finally:
+			del model
+			try:
+				if torch_device.type == "cuda":
+					torch.cuda.empty_cache()
+			finally:
+				if owned_input_level:
+					input_level.close()
+
+		if output_format == "legacy":
+			compute_external_distance_transform()
+		print("[predict3d] building OME-Zarr pyramids ...", flush=True)
+		if output_format == "compact":
+			output_adapter.build_pyramids(workers=os.cpu_count() or 1)
+		else:
+			build_product_omezarr_pyramids(
+				products=predict_adapter.output_products,
+				n_levels=n_levels,
+				ome_chunk=oc,
+				crop_zyx_by_product={
+					cos_product.name: (cos_oz0, cos_oy0, cos_ox0, cos_oz1, cos_oy1, cos_ox1),
+					normal_product.name: (other_oz0, other_oy0, other_ox0, other_oz1, other_oy1, other_ox1),
+					**(
+						{predict_adapter.pred_dt_product.name: (cos_oz0, cos_oy0, cos_ox0, cos_oz1, cos_oy1, cos_ox1)}
+						if predict_adapter.pred_dt_product is not None else {}
+					),
+				},
+			)
 	if dt_omezarr_path and output_format == "compact":
 		_remove_path_quiet(dt_omezarr_path)
 	_cleanup_predict3d_temp_files(out_dir, prefix, remove_current_process=True)
