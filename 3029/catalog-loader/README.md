@@ -23,17 +23,18 @@ This needs CMake 3.22+, Make, a C++20 compiler, and the CMake packages for Boost
 
 ## Source and resolution
 
-The [script](reproduce.py) applies only the `vc_reader` changes to [main at c8f498097](https://github.com/ScrollPrize/villa/commit/c8f498097390750cf514c4029281f332ed863a15). For the one shared loader file, it keeps [#2955](https://github.com/ScrollPrize/villa/pull/2955)'s `loadCatalogIntoCache` implementation when applying [#3029](https://github.com/ScrollPrize/villa/pull/3029). The second tree adds [#3150](https://github.com/ScrollPrize/villa/pull/3150). All other changes from each of these PRs within `vc_reader` are included.
+The [script](reproduce.py) reconstructs only `vc_reader`. Start with [main at 1ad413dc2](https://github.com/ScrollPrize/villa/commit/1ad413dc22b717e515e61c127a7864cf0bd17e91). Its reader tree matches the merge base with [#2955 at b816f2e3b](https://github.com/ScrollPrize/villa/pull/2955), so the script can apply the reader diff directly.
 
-| Directory | PRs | Expected vc_reader tree |
-|---|---|---|
-| pair | 2955, 3029 | `78828883869cd0c9f56335d944252cdf81db5114` |
-| trio | 2955, 3029, 3150 | `8fb04071a3ee8520761e2d3d6aa95512b3d9afd0` |
+* **Pair.** Keep #2955's `store_metadata.cpp` when adding [#3029 at fa7d7cd65](https://github.com/ScrollPrize/villa/pull/3029). This keeps the shared catalog cache. The only reader files that differ from #2955 are `include/vc_reader/file_ownership.hpp` and `tests/cpp/test_native_source_documents.cpp`.
+* **Trio.** Add [#3150 at f4347c3e7](https://github.com/ScrollPrize/villa/pull/3150). Skip its change to `catalog.hpp` because main already has the same `omeZarrVcd3d` declaration. This also keeps #2955's cache API.
 
-## Reference results
+| Directory | Expected vc_reader tree | Files |
+|---|---|---:|
+| pair | `94078911adb11eeceafb716b938ba7daeecdb832` | 834 |
+| trio | `fbdff0416d3318ae2b0650a4021a5ce0f885ac03` | 834 |
 
-On December 27, 2026, each tree passed `test_native_catalog`, `test_native_catalog_parse`, `test_native_catalog_cache` and `test_native_sources` on macOS arm64 with AppleClang 17 at `-O0`. The trio alone ran the probe. All [seven checks](probe.expected) passed. After an atomic rename, both modes saw the new sample, the original handle still held the old sample, and removing the file left no stale offline result.
+## What was verified
 
-A second run on December 30, 2026 used `reproduce.py --run` on macOS arm64 with AppleClang 17 at `-O0` and a local copy of the six pinned commits. The script verified 833 files in each tree. All four tests ran and passed on each tree with no skips. On the trio, the CMake-built probe produced the seven lines in [probe.expected](probe.expected) byte for byte.
+A fresh fetch reproduced both trees on macOS arm64. Every exported file matched an independent local merge of the same revisions. This checks source resolution only. The four native tests do not exercise the source documents test, the full reader or rendering.
 
-Linux remains untested. These checks cover catalog behavior only. They do not measure rendering speed or test the full reader.
+The [earlier inputs and native results](https://github.com/campbelltron1/villa/tree/caea33c51e1d4e426a9ec30bad2849cd38ee0246/3029/catalog-loader) use main at `c8f498097` and #2955 at `f6bba0b5e`. To reproduce those results, run the commands above from that revision in a fresh directory.

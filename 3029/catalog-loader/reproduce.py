@@ -9,14 +9,14 @@ import tempfile
 import xml.etree.ElementTree as ET
 
 HERE = Path(__file__).resolve().parent
-MAIN = "c8f498097390750cf514c4029281f332ed863a15"
+MAIN = "1ad413dc22b717e515e61c127a7864cf0bd17e91"
 BASE = "f182f60bde294c50583515b7a1e97e44386af848"
-CACHE = "f6bba0b5e6f2d4bc600b096ba64a32d7dfbfe4e9"
+CACHE = "b816f2e3baab2fcb8a0ddc93056ed27d989e80cf"
 RENDER = "fa7d7cd65ae3e5c0d4504d7c3c5703a2b3dde0f3"
 STORE_BASE = "54e1f07ad8097953035351f4b1db834ee1d59c99"
 STORE = "f4347c3e7cb9b98a58fdf14346c2390cf30f056f"
-PAIR = "78828883869cd0c9f56335d944252cdf81db5114"
-TRIO = "8fb04071a3ee8520761e2d3d6aa95512b3d9afd0"
+PAIR = "94078911adb11eeceafb716b938ba7daeecdb832"
+TRIO = "fbdff0416d3318ae2b0650a4021a5ce0f885ac03"
 TESTS = ["test_native_catalog", "test_native_catalog_parse",
          "test_native_catalog_cache", "test_native_sources"]
 
@@ -72,11 +72,12 @@ def prepare(repo, out):
 
     out.mkdir()
     git("read-tree", MAIN + ":vc_reader")
-    apply(BASE, CACHE)
+    apply(MAIN, CACHE)
     # Keep the loader from #2955 when applying the rest of #3029.
     apply(BASE, RENDER, "--exclude=src/cpp/zarr/store_metadata.cpp")
     export("pair", PAIR)
-    apply(STORE_BASE, STORE)
+    # Main already has the only declaration #3150 adds to catalog.hpp.
+    apply(STORE_BASE, STORE, "--exclude=include/vc_reader/catalog.hpp")
     export("trio", TRIO)
 
 
