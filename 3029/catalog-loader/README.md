@@ -86,3 +86,21 @@ The control must always recover. Omit `--strict` to report a stale legacy
 cache without failing the command. If your reader shows this problem, pass
 a new, empty `cache_dir` to `Catalog.load` while online and reuse that
 directory after a successful download. The probe never edits your cache.
+
+### Check invalid 304 responses
+
+```sh
+python3 revalidate.py --invalid-304 --strict /path/to/villa/vc_reader/tests/fixtures/training/catalog.json
+```
+
+The loopback server deliberately sends a 304 even when the reader sent no
+validator or the response names a different catalog. With an empty cache,
+the load must fail. With expired B on disk, the reader should warn, return
+B without updating its check time or tag, then fetch A on the next ordinary
+load. A valid conditional 304 without an ETag should still make B fresh.
+
+`marked B fresh` on any of the three invalid responses means the next
+ordinary load skipped the server. If the report also says `refresh kept B`,
+the reader sent A's tag for B. Even a forced refresh then missed segment
+`20250919125754`. Use a new cache directory as above. Omit `--strict` to
+report all cases without failing on accepted invalid responses.
