@@ -411,20 +411,28 @@ class gpu_pause_context:
         self._offload_fn = offload_fn or (lambda: None)
         self._reload_fn = reload_fn or (lambda: None)
         self._timeout = timeout
-        self._did_pause = False
         self._prev_socket: str | None = None
         self._server: GpuPauseServer | None = None
 
     def __enter__(self):
         if fcntl is None:
             return self  # no fcntl (Windows): nothing to pause, nothing to be paused by
+        try:
+            self._pause_previous()
+            self._server = GpuPauseServer(register=True)
+        except BaseException:
+            # Python only calls __exit__ after a successful __enter__.
+            self._resume_previous()
+            raise
+        return self
+
+    def _pause_previous(self):
         # Find and pause the current GPU owner.
         owner_sock = _find_owner_socket()
         if owner_sock is not None:
             try:
                 result = gpu_pause_client("pause", owner_sock, self._timeout)
                 if result == "ok":
-                    self._did_pause = True
                     self._prev_socket = owner_sock
                     print("[gpu_pause] paused previous owner", flush=True)
                 elif result == "already_paused":
@@ -436,32 +444,33 @@ class gpu_pause_context:
             except Exception as e:
                 print(f"[gpu_pause] pause failed: {e}", flush=True)
 
-        # Start own server so we can be paused by a future process.
-        self._server = GpuPauseServer(register=True)
-        return self
-
     def check(self):
         """Call periodically to allow a newer process to pause us."""
         if self._server is not None:
             self._server.check(self._offload_fn, self._reload_fn)
 
     def __exit__(self, exc_type, exc_val, exc_tb):
-        # Stop own server (pops from stack).
-        if self._server is not None:
-            self._server.close()
+        try:
+            if self._server is not None:
+                self._server.close()
+        finally:
             self._server = None
+            self._resume_previous()
+        return False
 
-        # Resume previous owner.
-        if self._did_pause and self._prev_socket:
+    def _resume_previous(self):
+        # Only an acknowledged pause in this entry gives us an owner to resume.
+        previous = self._prev_socket
+        self._prev_socket = None
+        if previous is not None:
             try:
                 result = gpu_pause_client(
-                    "resume", self._prev_socket, self._timeout,
+                    "resume", previous, self._timeout,
                 )
                 print(f"[gpu_pause] resumed previous owner ({result})",
                       flush=True)
             except Exception as e:
                 print(f"[gpu_pause] resume failed: {e}", flush=True)
-        return False
 
 
 # ---------------------------------------------------------------------------
