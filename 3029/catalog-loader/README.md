@@ -34,4 +34,6 @@ The [script](reproduce.py) applies only the `vc_reader` changes to [main at c8f4
 
 On December 27, 2026, each tree passed `test_native_catalog`, `test_native_catalog_parse`, `test_native_catalog_cache` and `test_native_sources` on macOS arm64 with AppleClang 17 at `-O0`. The trio alone ran the probe. All [seven checks](probe.expected) passed. After an atomic rename, both modes saw the new sample, the original handle still held the old sample, and removing the file left no stale offline result.
 
-The original run compiled the probe separately. This package adds a CMake target and an empty-directory check before writing the fixtures. The two source exports (833 files each), CMake configuration, test discovery and result handling were checked separately. A fresh native run with this wrapper and a Linux run remain unverified. These checks cover catalog behavior only. They do not measure rendering speed or test the full reader.
+A second run on December 30, 2026 used `reproduce.py --run` on macOS arm64 with AppleClang 17 at `-O0` and a local copy of the six pinned commits. The script verified 833 files in each tree. All four tests ran and passed on each tree with no skips. On the trio, the CMake-built probe produced the seven lines in [probe.expected](probe.expected) byte for byte.
+
+Linux remains untested. These checks cover catalog behavior only. They do not measure rendering speed or test the full reader.
