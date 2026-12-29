@@ -56,7 +56,12 @@ another load. Both paths must send A's ETag again, accept a 304 without rewritin
 the cached catalog and serve the next read without another request.
 
 The other two cases download B in full, then switch the server back to A.
-With a tag on B, the last request should send B's tag. Without one, it should
-send no tag. Both cases should restore the segment. `stale B after 304` means
-the client sent A's tag while it had B on disk and kept the wrong catalog.
-This is a diagnostic, so check the printed outcomes even when it exits successfully.
+For a tagged B, the server first replies to a conditional request with a 304
+that omits the ETag. The reader must keep B's file and tag, update the check
+time and send B's tag again when A returns. For an untagged B, the reader
+must discard A's old tag and make the next request unconditionally.
+
+Both cases should restore the segment. `stale B after 304` means the reader
+sent A's tag while it had B on disk and kept the wrong catalog. By default
+the script reports that outcome and exits successfully. Add `--strict` to
+make it exit with status 1 if the segment is still missing.
