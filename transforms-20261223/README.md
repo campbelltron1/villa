@@ -23,6 +23,12 @@ Limits:
 - Matched points cover roughly 12% to 94% of the original height (88% for PHerc0257 and PHerc0268). Outside that range the matrix is extrapolated.
 - The largest single test error is 4.6 voxels (PHerc0211).
 
+## Side by side
+
+![The same place in the original and Dec 23 volumes of four scrolls](dec23-transform-panels.png)
+
+Left: original volume. Middle: Dec 23 volume at the same voxel index. Right: Dec 23 volume through the transform. For each scroll the spot is the test point whose miss is closest to that scroll's median. The correlation with the original picture is 0.01 to 0.05 at the same index and 0.91 to 0.98 through the transform. `scripts/panel.py PHerc1447 PHerc0257 PHerc0211 PHerc1218` reads the blocks and `scripts/draw.py` draws the picture.
+
 ## Check against a published transform
 
 The bucket already has a transform for PHerc0125 from the Dec 2 reconstruction of the same scan (`20261202110721-to-20250821151825-r1`, 6,661 points). After measuring the small shift between the Dec 2 and Dec 23 volumes (0.4 voxel in x, 0.5 in y, 0.0 in z, 12 blocks), our PHerc0125 matrix and that one agree to 0.20 voxel (median) and 0.60 (largest) at our 31 points. The other nine scrolls have no published transform to compare with.
