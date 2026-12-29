@@ -7,7 +7,7 @@ del _os
 import argparse
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 import json
 import math
 import os
@@ -1437,462 +1437,457 @@ def run_preprocess_3d(
 	output_location, output_format = resolve_output(output_path, output_format)
 	output_path = str(output_location)
 
-	# The caller may hand over an already opened level (the CLI does); otherwise open one here.
-	owned_input_level = input_level is None
-	if input_level is None:
-		input_level = InputLevel(
-			str(input_path),
-			cache_dir=input_disk_cache_dir,
-			cache_max_bytes=(
-				None if input_disk_cache_gib is None else int(float(input_disk_cache_gib) * (1 << 30))
-			),
-			memory_cache=int(float(input_cache_gib) * (1 << 30)),
-			threads=int(input_io_threads),
-			connections=int(input_connections),
-			read_ahead_tiles=int(read_ahead_tiles),
-		)
-	a_in = input_level.reader
-	sh = tuple(input_level.shape)
-
-	# Resolve base shape first (needed to scale crop from base to input coords)
-	base_shape_zyx = _resolve_base_shape(input_path, base_ref, base_scale)
-	if base_shape_zyx is None:
-		raise ValueError(
-			"cannot determine base_shape_zyx — required for OME-Zarr output. "
-			"Pass --base-ref or ensure the input is inside an OME-Zarr group."
-		)
-
-	import math as _math
-	input_sd = max(1, round(base_shape_zyx[0] / sh[0]))
-
-	# crop_xyzwhd is in BASE coordinates — scale to input resolution
-	crop_input: tuple[int, int, int, int, int, int] | None = None
-	if crop_xyzwhd is not None:
-		bx, by, bz, bw, bh, bd = (int(v) for v in crop_xyzwhd)
-		crop_input = (
-			bx // input_sd, by // input_sd, bz // input_sd,
-			max(1, bw // input_sd), max(1, bh // input_sd), max(1, bd // input_sd),
-		)
-
-	z0, z1, y0, y1, x0, x1 = _crop_xyzwhd_bounds(shape_zyx=sh, crop_xyzwhd=crop_input)
-	nz = z1 - z0
-	ny = y1 - y0
-	nx_dim = x1 - x0
-	if nz <= 0 or ny <= 0 or nx_dim <= 0:
-		raise ValueError(
-			f"empty crop: x=[{x0},{x1}) y=[{y0},{y1}) z=[{z0},{z1}) in shape={sh}\n"
-			f"  base crop={crop_xyzwhd} → input crop={crop_input} (input_sd={input_sd})"
-		)
-
-	resolved_devices = resolve_inference_devices(device=device, devices=devices, auto_mps=True)
-	torch_device = resolved_devices[0]
-
-	print(
-		f"[predict3d] input={input_path} shape={sh} input_sd={input_sd}\n"
-		f"  base_shape={base_shape_zyx} base_crop={crop_xyzwhd}\n"
-		f"  input_crop=({x0},{y0},{z0},{nx_dim},{ny},{nz}) "
-		f"cos_scaledown={cos_scaledown} scaledown={scaledown} "
-		f"devices={','.join(str(value) for value in resolved_devices)}",
-		flush=True,
-	)
-
-	out_dir = os.path.dirname(os.path.abspath(output_path))
-	os.makedirs(out_dir, exist_ok=True)
-
-	# Derive zarr name prefix from JSON filename: "s5.lasagna.json" → "s5_"
-	json_stem = os.path.basename(output_path).removesuffix(".lasagna.json").removesuffix(".zarr")
-	prefix = f"{json_stem}_" if json_stem else ""
-
-	# Output dimensions for each resolution
-	cos_sd = max(1, int(cos_scaledown))
-	other_sd = max(1, int(scaledown))
-
-	full_cos_z = _ds_end(sh[0], cos_sd)
-	full_cos_y = _ds_end(sh[1], cos_sd)
-	full_cos_x = _ds_end(sh[2], cos_sd)
-
-	full_other_z = _ds_end(sh[0], other_sd)
-	full_other_y = _ds_end(sh[1], other_sd)
-	full_other_x = _ds_end(sh[2], other_sd)
-
-	# OME-Zarr output chunk size (needed for crop rounding)
-	oc = max(1, int(ome_chunk))
-
-	# Crop offsets at each output resolution, rounded to ome_chunk boundaries
-	# so every write fills complete chunks (enables per-chunk skip on resume).
-	cos_oz0 = (_ds_index(z0, cos_sd) // oc) * oc
-	cos_oy0 = (_ds_index(y0, cos_sd) // oc) * oc
-	cos_ox0 = (_ds_index(x0, cos_sd) // oc) * oc
-	cos_oz1 = min(full_cos_z, ((_ds_end(z1, cos_sd) + oc - 1) // oc) * oc)
-	cos_oy1 = min(full_cos_y, ((_ds_end(y1, cos_sd) + oc - 1) // oc) * oc)
-	cos_ox1 = min(full_cos_x, ((_ds_end(x1, cos_sd) + oc - 1) // oc) * oc)
-
-	other_oz0 = (_ds_index(z0, other_sd) // oc) * oc
-	other_oy0 = (_ds_index(y0, other_sd) // oc) * oc
-	other_ox0 = (_ds_index(x0, other_sd) // oc) * oc
-	other_oz1 = min(full_other_z, ((_ds_end(z1, other_sd) + oc - 1) // oc) * oc)
-	other_oy1 = min(full_other_y, ((_ds_end(y1, other_sd) + oc - 1) // oc) * oc)
-	other_ox1 = min(full_other_x, ((_ds_end(x1, other_sd) + oc - 1) // oc) * oc)
-
-	# Expand input crop to cover the rounded output chunk boundaries.
-	# The accumulator must produce data for every output chunk.
-	z0 = min(z0, cos_oz0 * cos_sd, other_oz0 * other_sd)
-	y0 = min(y0, cos_oy0 * cos_sd, other_oy0 * other_sd)
-	x0 = min(x0, cos_ox0 * cos_sd, other_ox0 * other_sd)
-	z1 = max(z1, min(sh[0], cos_oz1 * cos_sd), min(sh[0], other_oz1 * other_sd))
-	y1 = max(y1, min(sh[1], cos_oy1 * cos_sd), min(sh[1], other_oy1 * other_sd))
-	x1 = max(x1, min(sh[2], cos_ox1 * cos_sd), min(sh[2], other_ox1 * other_sd))
-	z0 = max(0, z0); y0 = max(0, y0); x0 = max(0, x0)
-	nz = z1 - z0; ny = y1 - y0; nx_dim = x1 - x0
-
-	# Recompute ALL output offsets from expanded crop
-	cos_oz0 = (_ds_index(z0, cos_sd) // oc) * oc
-	cos_oy0 = (_ds_index(y0, cos_sd) // oc) * oc
-	cos_ox0 = (_ds_index(x0, cos_sd) // oc) * oc
-	cos_oz1 = min(full_cos_z, ((_ds_end(z1, cos_sd) + oc - 1) // oc) * oc)
-	cos_oy1 = min(full_cos_y, ((_ds_end(y1, cos_sd) + oc - 1) // oc) * oc)
-	cos_ox1 = min(full_cos_x, ((_ds_end(x1, cos_sd) + oc - 1) // oc) * oc)
-	other_oz0 = (_ds_index(z0, other_sd) // oc) * oc
-	other_oy0 = (_ds_index(y0, other_sd) // oc) * oc
-	other_ox0 = (_ds_index(x0, other_sd) // oc) * oc
-	other_oz1 = min(full_other_z, ((_ds_end(z1, other_sd) + oc - 1) // oc) * oc)
-	other_oy1 = min(full_other_y, ((_ds_end(y1, other_sd) + oc - 1) // oc) * oc)
-	other_ox1 = min(full_other_x, ((_ds_end(x1, other_sd) + oc - 1) // oc) * oc)
-
-	# Recompute output region sizes with expanded crop
-	cos_wz = cos_oz1 - cos_oz0
-	cos_wy = cos_oy1 - cos_oy0
-	cos_wx = cos_ox1 - cos_ox0
-	other_wz = other_oz1 - other_oz0
-	other_wy = other_oy1 - other_oy0
-	other_wx = other_ox1 - other_ox0
-
-	# Effective scaledowns from base and OME-Zarr level numbers
-	effective_cos_sd = input_sd * cos_sd
-	effective_other_sd = input_sd * other_sd
-	cos_level = round(_math.log2(effective_cos_sd)) if effective_cos_sd > 1 else 0
-	other_level = round(_math.log2(effective_other_sd)) if effective_other_sd > 1 else 0
-	# Ensure enough levels
-	n_levels = max(n_levels, cos_level + 2, other_level + 2)
-	print(f"[predict3d] input_sd={input_sd} cos_level={cos_level} other_level={other_level} "
-		  f"n_levels={n_levels}", flush=True)
-
-	# Validate pred-dt source and determine its scale relative to base
-	pred_dt_zarr = None
-	pred_sd = 1       # pred zarr scaledown from base (1 = full res)
-	pred_per_cos = effective_cos_sd  # pred voxels per cos output voxel
-	if pred_dt_path:
-		pred_dt_path = pred_dt_path.rstrip("/")
-		pred_dt_zarr = open_zarr(pred_dt_path)
-		_pred_shape = tuple(int(v) for v in pred_dt_zarr.shape)
-		if len(_pred_shape) != 3:
-			raise ValueError(f"pred-dt array must be 3D (Z,Y,X), got shape {_pred_shape}")
-		# pred zarr scaledown relative to base
-		pred_sd = max(1, round(base_shape_zyx[0] / _pred_shape[0]))
-		# How many pred voxels per cos output voxel
-		pred_per_cos = max(1, effective_cos_sd // pred_sd)
-		print(f"[predict3d] pred-dt={pred_dt_path} shape={_pred_shape} "
-			  f"pred_sd={pred_sd} pred_per_cos={pred_per_cos}", flush=True)
-		# Validate base_shape is consistent with pred zarr
-		for dim, bs, ps in zip("ZYX", base_shape_zyx, _pred_shape):
-			expected = _omezarr_level_shape(base_shape_zyx, round(_math.log2(pred_sd)) if pred_sd > 1 else 0)
-			break  # just need the tuple
-		pred_level = round(_math.log2(pred_sd)) if pred_sd > 1 else 0
-		expected_pred_shape = _omezarr_level_shape(base_shape_zyx, pred_level)
-		for dim, exp, actual in zip("ZYX", expected_pred_shape, _pred_shape):
-			if abs(exp - actual) > 1:
-				raise ValueError(
-					f"base_shape {base_shape_zyx} implies pred level {pred_level} shape "
-					f"{expected_pred_shape}, but actual pred shape is {_pred_shape}. "
-					f"Dimension {dim}: expected {exp}, got {actual}. "
-					f"Check --base-ref or ensure the input zarr group has level 0."
-				)
-
-	# --- Create OME-Zarr outputs ---
-	cos_omezarr_path = os.path.join(out_dir, f"{prefix}cos.ome.zarr")
-	gm_omezarr_path = os.path.join(out_dir, f"{prefix}grad_mag.ome.zarr")
-	nx_omezarr_path = os.path.join(out_dir, f"{prefix}nx.ome.zarr")
-	ny_omezarr_path = os.path.join(out_dir, f"{prefix}ny.ome.zarr")
-	dt_omezarr_path = os.path.join(out_dir, f"{prefix}pred_dt.ome.zarr") if pred_dt_path else None
-	if dt_omezarr_path and output_format == "compact":
-		# Resumable scratch only; the authoritative pred_dt joins the packed chunk.
-		dt_omezarr_path = os.path.join(out_dir, f".{prefix}pred_dt.staging.zarr")
-
-	predict_adapter = LasagnaCosPredict3DAdapter(
-		checkpoint=unet3d_checkpoint,
-		tile_size=tile_size,
-		device_name=str(torch_device),
-		cos_product=OutputProductSpec(
-			name=LasagnaCosPredict3DAdapter.COS_PRODUCT,
-			level=cos_level,
-			scaledown=effective_cos_sd,
-			channels=(OutputChannelSpec("cos", relative_path=cos_omezarr_path),),
-			chunk_size=oc,
-			pyramid_policy=PYRAMID_POLICY_SCALAR,
-			inference_scaledown=cos_sd,
-		),
-		normal_product=OutputProductSpec(
-			name=LasagnaCosPredict3DAdapter.NORMAL_PRODUCT,
-			level=other_level,
-			scaledown=effective_other_sd,
-			channels=(
-				OutputChannelSpec("grad_mag", relative_path=gm_omezarr_path),
-				OutputChannelSpec("nx", relative_path=nx_omezarr_path),
-				OutputChannelSpec("ny", relative_path=ny_omezarr_path),
-			),
-			chunk_size=oc,
-			pyramid_policy=PYRAMID_POLICY_CUSTOM,
-			accumulator_channel_count=LasagnaCosPredict3DAdapter.NORMAL_RAW_CHANNEL_COUNT,
-			inference_scaledown=other_sd,
-		),
-		pred_dt_product=(
-			OutputProductSpec(
-				name=LasagnaCosPredict3DAdapter.PRED_DT_PRODUCT,
-				level=cos_level,
-				scaledown=effective_cos_sd,
-				channels=(OutputChannelSpec("pred_dt", relative_path=dt_omezarr_path),),
-				chunk_size=oc,
-				pyramid_policy=PYRAMID_POLICY_SCALAR,
-			)
-			if dt_omezarr_path is not None
-			else None
-		),
-	)
-	# Only stores holding chunks constrain a resume: an interrupted setup can leave empty ones.
-	# The marker is a store attribute so it stays with the chunks it describes.
-	kernel_stores = [Path(output_path)] if output_format == "compact" else [
-		Path(path) for path in (cos_omezarr_path, gm_omezarr_path, nx_omezarr_path, ny_omezarr_path)]
-	stored_kernels = set()
-	for store in kernel_stores:
-		if any(path.is_file() and not path.name.startswith(".") for path in store.rglob("*")):
-			attrs_path = store / ".zattrs"
-			stored_kernels.add(attrs_path.is_file()
-				and json.loads(attrs_path.read_text()).get(CONV3D_2D_KERNELS_MARKER, False))
-	if len(stored_kernels) > 1:
-		raise ValueError(f"{output_path}: stores hold chunks from both 3-D convolution kernel paths; "
-			"delete them and rerun")
-	predict_adapter.conv3d_2d_kernels = _conv3d_2d_kernels_for_run(
-		device=torch_device,
-		output_exists=bool(stored_kernels),
-		marker_exists=True in stored_kernels,
-		keep_native=os.environ.get("VESUVIUS_MPS_NATIVE_CONV3D") == "1",
-	)
-	if torch_device.type == "mps" and predict_adapter.conv3d_2d_kernels:
-		print("[predict3d] 3-D convolutions: 2-D kernels (Apple GPU)", flush=True)
-	elif torch_device.type == "mps":
-		reason = ("VESUVIUS_MPS_NATIVE_CONV3D=1" if os.environ.get("VESUVIUS_MPS_NATIVE_CONV3D") == "1"
-			else "resuming an output started with them")
-		print(f"[predict3d] 3-D convolutions: PyTorch's own kernels ({reason})", flush=True)
-	if output_format == "compact":
-		output_adapter = CompactOutputAdapter(root=output_path, products=predict_adapter.output_products,
-			n_levels=n_levels, validity_channel="grad_mag")
-	else:
-		output_adapter = OmeZarrOutputAdapter(
-			products=predict_adapter.output_products, n_levels=n_levels,
-		)
-	cos_product = predict_adapter.cos_product
-	normal_product = predict_adapter.normal_product
-	output_regions = {
-		cos_product.name: (cos_oz0, cos_oy0, cos_ox0, cos_oz1, cos_oy1, cos_ox1),
-		normal_product.name: (other_oz0, other_oy0, other_ox0, other_oz1, other_oy1, other_ox1),
-	}
-	output_shapes = {
-		cos_product.name: (full_cos_z, full_cos_y, full_cos_x),
-		normal_product.name: (full_other_z, full_other_y, full_other_x),
-	}
-	# A different backend can reopen stored chunks, but must reject missing
-	# supported chunks before publishing a crop or replacing its provenance.
-	if predict_adapter.conv3d_2d_kernels and any(d.type != "mps" for d in resolved_devices):
-		for product in predict_adapter.model_output_products:
-			z0_out, y0_out, x0_out, z1_out, y1_out, x1_out = output_regions[product.name]
-			shape = output_shapes[product.name]
-			array_exists = output_format != "compact" or (
-				output_adapter.array_path(product) / ".zarray"
-			).is_file()
-			for origin in _iter_chunk_origins_for_region(
-				z0_out, z1_out, y0_out, y1_out, x0_out, x1_out, oc, shape,
-			):
-				if array_exists and output_adapter.product_chunk_complete(product, chunk_origin_zyx=origin):
-					continue
-				if _output_chunk_has_source(origin, oc, shape, product.inference_scaledown, sh, input_level):
-					if owned_input_level:
-						input_level.close()
-					raise _MPSResumeRequired()
-	if on_output_start is not None:
-		on_output_start()
-	_removed_tmp = _cleanup_predict3d_temp_files(out_dir, prefix)
-	if _removed_tmp > 0:
-		print(f"[predict3d] removed {_removed_tmp} stale temp path(s) from {out_dir}", flush=True)
-	if output_format == "compact":
-		output_adapter.prepare(base_shape_zyx=base_shape_zyx, ome_chunk=oc, ome_compressor=ome_compressor,
-			source_to_base=source_to_base, grad_mag_factor=1.0/input_sd,
-			crop=crop_xyzwhd, provenance="../inference.json")
-		output_groups = None
-	else:
-		output_groups = create_product_omezarr_groups(
-			products=predict_adapter.output_products,
-			base_shape_zyx=base_shape_zyx,
-			n_levels=n_levels,
-			ome_chunk=oc,
-			ome_compressor=ome_compressor,
-		)
-		write_lasagna_product_manifest(
-			output_path=output_path,
-			products=predict_adapter.output_products,
-			base_shape_zyx=base_shape_zyx,
-			crop_xyzwhd_base=crop_xyzwhd,
-			source_to_base=source_to_base,
-			grad_mag_factor=_grad_mag_factor_from_input_sd(input_sd),
-			provenance_json="inference.json",
-		)
-	kernel_groups = [create_group(output_path)] if output_format == "compact" else [
-		output_groups[name] for name in ("cos", "grad_mag", "nx", "ny")]
-	for group in kernel_groups:
-		if group.attrs.get(CONV3D_2D_KERNELS_MARKER, False) != predict_adapter.conv3d_2d_kernels:
-			group.attrs[CONV3D_2D_KERNELS_MARKER] = predict_adapter.conv3d_2d_kernels
-
-	# Level arrays (3D) for writing
-	if dt_omezarr_path and output_format == "compact":
-		dt_lv_arr = _open_or_create_omezarr(dt_omezarr_path, base_shape_zyx, cos_level,
-			n_levels, oc, "pred_dt", ome_compressor)[str(cos_level)]
-		output_adapter.external_channels["pred_dt"] = str(Path(dt_omezarr_path) / str(cos_level))
-	else:
-		dt_lv_arr = output_groups["pred_dt"][str(cos_level)] if dt_omezarr_path else None
-
-	# Resume is handled per-chunk: _is_tile_done skips tiles whose output
-	# chunks exist, and the flush skips writing existing chunks.
-	sd_fine = cos_sd
-	sd_coarse = other_sd
-	pad0 = max(0, int(border))
-	stride = max(1, tile_size - overlap)
-	sd_max = max(sd_fine, sd_coarse)
-	Zp_acc = _round_up_to_multiple(nz + 2 * pad0, sd_max)
-	Yp_acc = _round_up_to_multiple(ny + 2 * pad0, sd_max)
-	Xp_acc = _round_up_to_multiple(nx_dim + 2 * pad0, sd_max)
-	Zo_f_acc, Yo_f_acc, Xo_f_acc = Zp_acc // sd_fine, Yp_acc // sd_fine, Xp_acc // sd_fine
-	Zo_c_acc, Yo_c_acc, Xo_c_acc = Zp_acc // sd_coarse, Yp_acc // sd_coarse, Xp_acc // sd_coarse
-
-	_t_total_start = time.time()
-
-	# Keep training paused through pyramid construction. Release the model
-	# and any input we opened as soon as tiled inference finishes.
+	# Enter the pause only once output setup succeeds. Keep it through the
+	# pyramids, but release our reader as soon as tiled inference finishes.
 	with ExitStack() as pause:
-		model = None
-		try:
-			from gpu_pause import gpu_pause_context
-			gpu_ctx = gpu_pause_context()
-			if gpu_ctx is not None:
-				pause.enter_context(gpu_ctx)
-
-			# Serial owns a loaded model. Multi-GPU workers construct their own model;
-			# calibration, when requested, is transferred as an explicit CPU state dict.
-			calibrated_state = None
-			from lasagna.cooperative_inference import enabled as cooperative_enabled
-			if cooperative_enabled(resolved_devices) and calibrate_norm:
-				raise ValueError("norm calibration is not supported during cooperative volume inference; calibrate the checkpoint first")
-			if (len(resolved_devices) == 1 and not cooperative_enabled(resolved_devices)) or calibrate_norm:
-				model = predict_adapter.load_model(device=torch_device)
-			if calibrate_norm:
-				_calibrate_instance_norm(
-					model, a_in, crop_slices=(z0, z1, y0, y1, x0, x1),
-					device=torch_device, tile_size=tile_size,
-				)
-				if len(resolved_devices) > 1:
-					predict_adapter.calibrated_instance_norm = True
-					model.to("cpu")
-					calibrated_state = {key: value.detach().cpu().clone() for key, value in model.state_dict().items()}
-					model = None
-					torch.cuda.empty_cache()
-
-			# The neural path is owned entirely by the shared multi-scale runner.  The
-			# prediction distance transform remains an independent external-source stage.
-			_progress = {
-				"t0": time.time(),
-				"finalized_base_z": min(
-					cos_oz0 * effective_cos_sd,
-					other_oz0 * effective_other_sd,
+		if input_level is None:
+			input_context = InputLevel(
+				str(input_path),
+				cache_dir=input_disk_cache_dir,
+				cache_max_bytes=(
+					None if input_disk_cache_gib is None else int(float(input_disk_cache_gib) * (1 << 30))
 				),
-				"finalized_base_z_total": min(
-					int(base_shape_zyx[0]),
-					cos_oz1 * effective_cos_sd,
-					other_oz1 * effective_other_sd,
-				),
-			}
-			def compute_external_distance_transform():
-				if pred_dt_zarr is None or dt_lv_arr is None:
-					return
-				base_z0 = cos_oz0 * effective_cos_sd
-				base_z1 = cos_oz1 * effective_cos_sd
-				if crop_xyzwhd is not None:
-					pdt_y0, pdt_y1 = y0 * input_sd // pred_sd, (y0 + ny) * input_sd // pred_sd
-					pdt_x0, pdt_x1 = x0 * input_sd // pred_sd, (x0 + nx_dim) * input_sd // pred_sd
-				else:
-					pdt_y0, pdt_y1 = 0, int(pred_dt_zarr.shape[1])
-					pdt_x0, pdt_x1 = 0, int(pred_dt_zarr.shape[2])
-				_compute_pred_dt_slab(
-					pred_zarr=pred_dt_zarr,
-					pred_path=pred_dt_path,
-					output_level_arr=dt_lv_arr,
-					output_omezarr_path=dt_omezarr_path,
-					output_level_key=str(cos_level),
-					pred_z0=base_z0 // pred_sd,
-					pred_z1=min(base_z1 // pred_sd, int(pred_dt_zarr.shape[0])),
-					pred_y0=pdt_y0,
-					pred_y1=pdt_y1,
-					pred_x0=pdt_x0,
-					pred_x1=pdt_x1,
-					out_z0=cos_oz0,
-					out_y0=cos_oy0,
-					out_x0=cos_ox0,
-					scaledown=pred_per_cos,
-					ome_chunk=oc,
-					n_levels=n_levels,
-					progress=_progress,
-				)
-			# Packed publication needs every channel ready; legacy retains its original
-			# neural inference -> external distance transform -> pyramid ordering.
-			if output_format == "compact":
-				compute_external_distance_transform()
-			_t_inference_start = time.time()
-			run_tiled_inference_3d(
-				model,
-				a_in,
-				crop_slices=(z0, z1, y0, y1, x0, x1),
-				device=torch_device,
-				model_adapter=predict_adapter,
-				output_adapter=output_adapter,
-				products=predict_adapter.model_output_products,
-				output_regions_zyx=output_regions,
-				full_output_shapes_zyx=output_shapes,
-				output_scaledown_base={
-					cos_product.name: effective_cos_sd,
-					normal_product.name: effective_other_sd,
-				},
-				tile_size=tile_size,
-				overlap=overlap,
-				border=border,
-				tmp_dir=out_dir,
-				progress=_progress,
-				temp_prefix=prefix,
-				devices=resolved_devices,
-				model_state=calibrated_state,
-				prefetch_workers=int(prefetch_workers),
-				slots_per_gpu=int(slots_per_gpu),
-				flush_workers=int(flush_workers),
-				prefetch_tiles_per_gpu=int(prefetch_tiles_per_gpu),
-				profile_pipeline=bool(profile_pipeline),
-				product_accumulator_dtype=str(product_accumulator_dtype),
-				accumulator_workers=int(accumulator_workers),
-				input_level=input_level,
+				memory_cache=int(float(input_cache_gib) * (1 << 30)),
+				threads=int(input_io_threads),
+				connections=int(input_connections),
+				read_ahead_tiles=int(read_ahead_tiles),
 			)
-		finally:
-			del model
+		else:
+			input_context = nullcontext(input_level)
+		with input_context as input_level:
+			a_in = input_level.reader
+			sh = tuple(input_level.shape)
+
+			# Resolve base shape first (needed to scale crop from base to input coords)
+			base_shape_zyx = _resolve_base_shape(input_path, base_ref, base_scale)
+			if base_shape_zyx is None:
+				raise ValueError(
+					"cannot determine base_shape_zyx — required for OME-Zarr output. "
+					"Pass --base-ref or ensure the input is inside an OME-Zarr group."
+				)
+
+			import math as _math
+			input_sd = max(1, round(base_shape_zyx[0] / sh[0]))
+
+			# crop_xyzwhd is in BASE coordinates — scale to input resolution
+			crop_input: tuple[int, int, int, int, int, int] | None = None
+			if crop_xyzwhd is not None:
+				bx, by, bz, bw, bh, bd = (int(v) for v in crop_xyzwhd)
+				crop_input = (
+					bx // input_sd, by // input_sd, bz // input_sd,
+					max(1, bw // input_sd), max(1, bh // input_sd), max(1, bd // input_sd),
+				)
+
+			z0, z1, y0, y1, x0, x1 = _crop_xyzwhd_bounds(shape_zyx=sh, crop_xyzwhd=crop_input)
+			nz = z1 - z0
+			ny = y1 - y0
+			nx_dim = x1 - x0
+			if nz <= 0 or ny <= 0 or nx_dim <= 0:
+				raise ValueError(
+					f"empty crop: x=[{x0},{x1}) y=[{y0},{y1}) z=[{z0},{z1}) in shape={sh}\n"
+					f"  base crop={crop_xyzwhd} → input crop={crop_input} (input_sd={input_sd})"
+				)
+
+			resolved_devices = resolve_inference_devices(device=device, devices=devices, auto_mps=True)
+			torch_device = resolved_devices[0]
+
+			print(
+				f"[predict3d] input={input_path} shape={sh} input_sd={input_sd}\n"
+				f"  base_shape={base_shape_zyx} base_crop={crop_xyzwhd}\n"
+				f"  input_crop=({x0},{y0},{z0},{nx_dim},{ny},{nz}) "
+				f"cos_scaledown={cos_scaledown} scaledown={scaledown} "
+				f"devices={','.join(str(value) for value in resolved_devices)}",
+				flush=True,
+			)
+
+			out_dir = os.path.dirname(os.path.abspath(output_path))
+			os.makedirs(out_dir, exist_ok=True)
+
+			# Derive zarr name prefix from JSON filename: "s5.lasagna.json" → "s5_"
+			json_stem = os.path.basename(output_path).removesuffix(".lasagna.json").removesuffix(".zarr")
+			prefix = f"{json_stem}_" if json_stem else ""
+
+			# Output dimensions for each resolution
+			cos_sd = max(1, int(cos_scaledown))
+			other_sd = max(1, int(scaledown))
+
+			full_cos_z = _ds_end(sh[0], cos_sd)
+			full_cos_y = _ds_end(sh[1], cos_sd)
+			full_cos_x = _ds_end(sh[2], cos_sd)
+
+			full_other_z = _ds_end(sh[0], other_sd)
+			full_other_y = _ds_end(sh[1], other_sd)
+			full_other_x = _ds_end(sh[2], other_sd)
+
+			# OME-Zarr output chunk size (needed for crop rounding)
+			oc = max(1, int(ome_chunk))
+
+			# Crop offsets at each output resolution, rounded to ome_chunk boundaries
+			# so every write fills complete chunks (enables per-chunk skip on resume).
+			cos_oz0 = (_ds_index(z0, cos_sd) // oc) * oc
+			cos_oy0 = (_ds_index(y0, cos_sd) // oc) * oc
+			cos_ox0 = (_ds_index(x0, cos_sd) // oc) * oc
+			cos_oz1 = min(full_cos_z, ((_ds_end(z1, cos_sd) + oc - 1) // oc) * oc)
+			cos_oy1 = min(full_cos_y, ((_ds_end(y1, cos_sd) + oc - 1) // oc) * oc)
+			cos_ox1 = min(full_cos_x, ((_ds_end(x1, cos_sd) + oc - 1) // oc) * oc)
+
+			other_oz0 = (_ds_index(z0, other_sd) // oc) * oc
+			other_oy0 = (_ds_index(y0, other_sd) // oc) * oc
+			other_ox0 = (_ds_index(x0, other_sd) // oc) * oc
+			other_oz1 = min(full_other_z, ((_ds_end(z1, other_sd) + oc - 1) // oc) * oc)
+			other_oy1 = min(full_other_y, ((_ds_end(y1, other_sd) + oc - 1) // oc) * oc)
+			other_ox1 = min(full_other_x, ((_ds_end(x1, other_sd) + oc - 1) // oc) * oc)
+
+			# Expand input crop to cover the rounded output chunk boundaries.
+			# The accumulator must produce data for every output chunk.
+			z0 = min(z0, cos_oz0 * cos_sd, other_oz0 * other_sd)
+			y0 = min(y0, cos_oy0 * cos_sd, other_oy0 * other_sd)
+			x0 = min(x0, cos_ox0 * cos_sd, other_ox0 * other_sd)
+			z1 = max(z1, min(sh[0], cos_oz1 * cos_sd), min(sh[0], other_oz1 * other_sd))
+			y1 = max(y1, min(sh[1], cos_oy1 * cos_sd), min(sh[1], other_oy1 * other_sd))
+			x1 = max(x1, min(sh[2], cos_ox1 * cos_sd), min(sh[2], other_ox1 * other_sd))
+			z0 = max(0, z0); y0 = max(0, y0); x0 = max(0, x0)
+			nz = z1 - z0; ny = y1 - y0; nx_dim = x1 - x0
+
+			# Recompute ALL output offsets from expanded crop
+			cos_oz0 = (_ds_index(z0, cos_sd) // oc) * oc
+			cos_oy0 = (_ds_index(y0, cos_sd) // oc) * oc
+			cos_ox0 = (_ds_index(x0, cos_sd) // oc) * oc
+			cos_oz1 = min(full_cos_z, ((_ds_end(z1, cos_sd) + oc - 1) // oc) * oc)
+			cos_oy1 = min(full_cos_y, ((_ds_end(y1, cos_sd) + oc - 1) // oc) * oc)
+			cos_ox1 = min(full_cos_x, ((_ds_end(x1, cos_sd) + oc - 1) // oc) * oc)
+			other_oz0 = (_ds_index(z0, other_sd) // oc) * oc
+			other_oy0 = (_ds_index(y0, other_sd) // oc) * oc
+			other_ox0 = (_ds_index(x0, other_sd) // oc) * oc
+			other_oz1 = min(full_other_z, ((_ds_end(z1, other_sd) + oc - 1) // oc) * oc)
+			other_oy1 = min(full_other_y, ((_ds_end(y1, other_sd) + oc - 1) // oc) * oc)
+			other_ox1 = min(full_other_x, ((_ds_end(x1, other_sd) + oc - 1) // oc) * oc)
+
+			# Recompute output region sizes with expanded crop
+			cos_wz = cos_oz1 - cos_oz0
+			cos_wy = cos_oy1 - cos_oy0
+			cos_wx = cos_ox1 - cos_ox0
+			other_wz = other_oz1 - other_oz0
+			other_wy = other_oy1 - other_oy0
+			other_wx = other_ox1 - other_ox0
+
+			# Effective scaledowns from base and OME-Zarr level numbers
+			effective_cos_sd = input_sd * cos_sd
+			effective_other_sd = input_sd * other_sd
+			cos_level = round(_math.log2(effective_cos_sd)) if effective_cos_sd > 1 else 0
+			other_level = round(_math.log2(effective_other_sd)) if effective_other_sd > 1 else 0
+			# Ensure enough levels
+			n_levels = max(n_levels, cos_level + 2, other_level + 2)
+			print(f"[predict3d] input_sd={input_sd} cos_level={cos_level} other_level={other_level} "
+				  f"n_levels={n_levels}", flush=True)
+
+			# Validate pred-dt source and determine its scale relative to base
+			pred_dt_zarr = None
+			pred_sd = 1       # pred zarr scaledown from base (1 = full res)
+			pred_per_cos = effective_cos_sd  # pred voxels per cos output voxel
+			if pred_dt_path:
+				pred_dt_path = pred_dt_path.rstrip("/")
+				pred_dt_zarr = open_zarr(pred_dt_path)
+				_pred_shape = tuple(int(v) for v in pred_dt_zarr.shape)
+				if len(_pred_shape) != 3:
+					raise ValueError(f"pred-dt array must be 3D (Z,Y,X), got shape {_pred_shape}")
+				# pred zarr scaledown relative to base
+				pred_sd = max(1, round(base_shape_zyx[0] / _pred_shape[0]))
+				# How many pred voxels per cos output voxel
+				pred_per_cos = max(1, effective_cos_sd // pred_sd)
+				print(f"[predict3d] pred-dt={pred_dt_path} shape={_pred_shape} "
+					  f"pred_sd={pred_sd} pred_per_cos={pred_per_cos}", flush=True)
+				# Validate base_shape is consistent with pred zarr
+				for dim, bs, ps in zip("ZYX", base_shape_zyx, _pred_shape):
+					expected = _omezarr_level_shape(base_shape_zyx, round(_math.log2(pred_sd)) if pred_sd > 1 else 0)
+					break  # just need the tuple
+				pred_level = round(_math.log2(pred_sd)) if pred_sd > 1 else 0
+				expected_pred_shape = _omezarr_level_shape(base_shape_zyx, pred_level)
+				for dim, exp, actual in zip("ZYX", expected_pred_shape, _pred_shape):
+					if abs(exp - actual) > 1:
+						raise ValueError(
+							f"base_shape {base_shape_zyx} implies pred level {pred_level} shape "
+							f"{expected_pred_shape}, but actual pred shape is {_pred_shape}. "
+							f"Dimension {dim}: expected {exp}, got {actual}. "
+							f"Check --base-ref or ensure the input zarr group has level 0."
+						)
+
+			# --- Create OME-Zarr outputs ---
+			cos_omezarr_path = os.path.join(out_dir, f"{prefix}cos.ome.zarr")
+			gm_omezarr_path = os.path.join(out_dir, f"{prefix}grad_mag.ome.zarr")
+			nx_omezarr_path = os.path.join(out_dir, f"{prefix}nx.ome.zarr")
+			ny_omezarr_path = os.path.join(out_dir, f"{prefix}ny.ome.zarr")
+			dt_omezarr_path = os.path.join(out_dir, f"{prefix}pred_dt.ome.zarr") if pred_dt_path else None
+			if dt_omezarr_path and output_format == "compact":
+				# Resumable scratch only; the authoritative pred_dt joins the packed chunk.
+				dt_omezarr_path = os.path.join(out_dir, f".{prefix}pred_dt.staging.zarr")
+
+			predict_adapter = LasagnaCosPredict3DAdapter(
+				checkpoint=unet3d_checkpoint,
+				tile_size=tile_size,
+				device_name=str(torch_device),
+				cos_product=OutputProductSpec(
+					name=LasagnaCosPredict3DAdapter.COS_PRODUCT,
+					level=cos_level,
+					scaledown=effective_cos_sd,
+					channels=(OutputChannelSpec("cos", relative_path=cos_omezarr_path),),
+					chunk_size=oc,
+					pyramid_policy=PYRAMID_POLICY_SCALAR,
+					inference_scaledown=cos_sd,
+				),
+				normal_product=OutputProductSpec(
+					name=LasagnaCosPredict3DAdapter.NORMAL_PRODUCT,
+					level=other_level,
+					scaledown=effective_other_sd,
+					channels=(
+						OutputChannelSpec("grad_mag", relative_path=gm_omezarr_path),
+						OutputChannelSpec("nx", relative_path=nx_omezarr_path),
+						OutputChannelSpec("ny", relative_path=ny_omezarr_path),
+					),
+					chunk_size=oc,
+					pyramid_policy=PYRAMID_POLICY_CUSTOM,
+					accumulator_channel_count=LasagnaCosPredict3DAdapter.NORMAL_RAW_CHANNEL_COUNT,
+					inference_scaledown=other_sd,
+				),
+				pred_dt_product=(
+					OutputProductSpec(
+						name=LasagnaCosPredict3DAdapter.PRED_DT_PRODUCT,
+						level=cos_level,
+						scaledown=effective_cos_sd,
+						channels=(OutputChannelSpec("pred_dt", relative_path=dt_omezarr_path),),
+						chunk_size=oc,
+						pyramid_policy=PYRAMID_POLICY_SCALAR,
+					)
+					if dt_omezarr_path is not None
+					else None
+				),
+			)
+			# Only stores holding chunks constrain a resume: an interrupted setup can leave empty ones.
+			# The marker is a store attribute so it stays with the chunks it describes.
+			kernel_stores = [Path(output_path)] if output_format == "compact" else [
+				Path(path) for path in (cos_omezarr_path, gm_omezarr_path, nx_omezarr_path, ny_omezarr_path)]
+			stored_kernels = set()
+			for store in kernel_stores:
+				if any(path.is_file() and not path.name.startswith(".") for path in store.rglob("*")):
+					attrs_path = store / ".zattrs"
+					stored_kernels.add(attrs_path.is_file()
+						and json.loads(attrs_path.read_text()).get(CONV3D_2D_KERNELS_MARKER, False))
+			if len(stored_kernels) > 1:
+				raise ValueError(f"{output_path}: stores hold chunks from both 3-D convolution kernel paths; "
+					"delete them and rerun")
+			predict_adapter.conv3d_2d_kernels = _conv3d_2d_kernels_for_run(
+				device=torch_device,
+				output_exists=bool(stored_kernels),
+				marker_exists=True in stored_kernels,
+				keep_native=os.environ.get("VESUVIUS_MPS_NATIVE_CONV3D") == "1",
+			)
+			if torch_device.type == "mps" and predict_adapter.conv3d_2d_kernels:
+				print("[predict3d] 3-D convolutions: 2-D kernels (Apple GPU)", flush=True)
+			elif torch_device.type == "mps":
+				reason = ("VESUVIUS_MPS_NATIVE_CONV3D=1" if os.environ.get("VESUVIUS_MPS_NATIVE_CONV3D") == "1"
+					else "resuming an output started with them")
+				print(f"[predict3d] 3-D convolutions: PyTorch's own kernels ({reason})", flush=True)
+			if output_format == "compact":
+				output_adapter = CompactOutputAdapter(root=output_path, products=predict_adapter.output_products,
+					n_levels=n_levels, validity_channel="grad_mag")
+			else:
+				output_adapter = OmeZarrOutputAdapter(
+					products=predict_adapter.output_products, n_levels=n_levels,
+				)
+			cos_product = predict_adapter.cos_product
+			normal_product = predict_adapter.normal_product
+			output_regions = {
+				cos_product.name: (cos_oz0, cos_oy0, cos_ox0, cos_oz1, cos_oy1, cos_ox1),
+				normal_product.name: (other_oz0, other_oy0, other_ox0, other_oz1, other_oy1, other_ox1),
+			}
+			output_shapes = {
+				cos_product.name: (full_cos_z, full_cos_y, full_cos_x),
+				normal_product.name: (full_other_z, full_other_y, full_other_x),
+			}
+			# A different backend can reopen stored chunks, but must reject missing
+			# supported chunks before publishing a crop or replacing its provenance.
+			if predict_adapter.conv3d_2d_kernels and any(d.type != "mps" for d in resolved_devices):
+				for product in predict_adapter.model_output_products:
+					z0_out, y0_out, x0_out, z1_out, y1_out, x1_out = output_regions[product.name]
+					shape = output_shapes[product.name]
+					array_exists = output_format != "compact" or (
+						output_adapter.array_path(product) / ".zarray"
+					).is_file()
+					for origin in _iter_chunk_origins_for_region(
+						z0_out, z1_out, y0_out, y1_out, x0_out, x1_out, oc, shape,
+					):
+						if array_exists and output_adapter.product_chunk_complete(product, chunk_origin_zyx=origin):
+							continue
+						if _output_chunk_has_source(origin, oc, shape, product.inference_scaledown, sh, input_level):
+							raise _MPSResumeRequired()
+			if on_output_start is not None:
+				on_output_start()
+			_removed_tmp = _cleanup_predict3d_temp_files(out_dir, prefix)
+			if _removed_tmp > 0:
+				print(f"[predict3d] removed {_removed_tmp} stale temp path(s) from {out_dir}", flush=True)
+			if output_format == "compact":
+				output_adapter.prepare(base_shape_zyx=base_shape_zyx, ome_chunk=oc, ome_compressor=ome_compressor,
+					source_to_base=source_to_base, grad_mag_factor=1.0/input_sd,
+					crop=crop_xyzwhd, provenance="../inference.json")
+				output_groups = None
+			else:
+				output_groups = create_product_omezarr_groups(
+					products=predict_adapter.output_products,
+					base_shape_zyx=base_shape_zyx,
+					n_levels=n_levels,
+					ome_chunk=oc,
+					ome_compressor=ome_compressor,
+				)
+				write_lasagna_product_manifest(
+					output_path=output_path,
+					products=predict_adapter.output_products,
+					base_shape_zyx=base_shape_zyx,
+					crop_xyzwhd_base=crop_xyzwhd,
+					source_to_base=source_to_base,
+					grad_mag_factor=_grad_mag_factor_from_input_sd(input_sd),
+					provenance_json="inference.json",
+				)
+			kernel_groups = [create_group(output_path)] if output_format == "compact" else [
+				output_groups[name] for name in ("cos", "grad_mag", "nx", "ny")]
+			for group in kernel_groups:
+				if group.attrs.get(CONV3D_2D_KERNELS_MARKER, False) != predict_adapter.conv3d_2d_kernels:
+					group.attrs[CONV3D_2D_KERNELS_MARKER] = predict_adapter.conv3d_2d_kernels
+
+			# Level arrays (3D) for writing
+			if dt_omezarr_path and output_format == "compact":
+				dt_lv_arr = _open_or_create_omezarr(dt_omezarr_path, base_shape_zyx, cos_level,
+					n_levels, oc, "pred_dt", ome_compressor)[str(cos_level)]
+				output_adapter.external_channels["pred_dt"] = str(Path(dt_omezarr_path) / str(cos_level))
+			else:
+				dt_lv_arr = output_groups["pred_dt"][str(cos_level)] if dt_omezarr_path else None
+
+			# Resume is handled per-chunk: _is_tile_done skips tiles whose output
+			# chunks exist, and the flush skips writing existing chunks.
+			sd_fine = cos_sd
+			sd_coarse = other_sd
+			pad0 = max(0, int(border))
+			stride = max(1, tile_size - overlap)
+			sd_max = max(sd_fine, sd_coarse)
+			Zp_acc = _round_up_to_multiple(nz + 2 * pad0, sd_max)
+			Yp_acc = _round_up_to_multiple(ny + 2 * pad0, sd_max)
+			Xp_acc = _round_up_to_multiple(nx_dim + 2 * pad0, sd_max)
+			Zo_f_acc, Yo_f_acc, Xo_f_acc = Zp_acc // sd_fine, Yp_acc // sd_fine, Xp_acc // sd_fine
+			Zo_c_acc, Yo_c_acc, Xo_c_acc = Zp_acc // sd_coarse, Yp_acc // sd_coarse, Xp_acc // sd_coarse
+
+			_t_total_start = time.time()
+
+			model = None
 			try:
+				from gpu_pause import gpu_pause_context
+				gpu_ctx = gpu_pause_context()
+				if gpu_ctx is not None:
+					pause.enter_context(gpu_ctx)
+
+				# Serial owns a loaded model. Multi-GPU workers construct their own model;
+				# calibration, when requested, is transferred as an explicit CPU state dict.
+				calibrated_state = None
+				from lasagna.cooperative_inference import enabled as cooperative_enabled
+				if cooperative_enabled(resolved_devices) and calibrate_norm:
+					raise ValueError("norm calibration is not supported during cooperative volume inference; calibrate the checkpoint first")
+				if (len(resolved_devices) == 1 and not cooperative_enabled(resolved_devices)) or calibrate_norm:
+					model = predict_adapter.load_model(device=torch_device)
+				if calibrate_norm:
+					_calibrate_instance_norm(
+						model, a_in, crop_slices=(z0, z1, y0, y1, x0, x1),
+						device=torch_device, tile_size=tile_size,
+					)
+					if len(resolved_devices) > 1:
+						predict_adapter.calibrated_instance_norm = True
+						model.to("cpu")
+						calibrated_state = {key: value.detach().cpu().clone() for key, value in model.state_dict().items()}
+						model = None
+						torch.cuda.empty_cache()
+
+				# The neural path is owned entirely by the shared multi-scale runner.  The
+				# prediction distance transform remains an independent external-source stage.
+				_progress = {
+					"t0": time.time(),
+					"finalized_base_z": min(
+						cos_oz0 * effective_cos_sd,
+						other_oz0 * effective_other_sd,
+					),
+					"finalized_base_z_total": min(
+						int(base_shape_zyx[0]),
+						cos_oz1 * effective_cos_sd,
+						other_oz1 * effective_other_sd,
+					),
+				}
+				def compute_external_distance_transform():
+					if pred_dt_zarr is None or dt_lv_arr is None:
+						return
+					base_z0 = cos_oz0 * effective_cos_sd
+					base_z1 = cos_oz1 * effective_cos_sd
+					if crop_xyzwhd is not None:
+						pdt_y0, pdt_y1 = y0 * input_sd // pred_sd, (y0 + ny) * input_sd // pred_sd
+						pdt_x0, pdt_x1 = x0 * input_sd // pred_sd, (x0 + nx_dim) * input_sd // pred_sd
+					else:
+						pdt_y0, pdt_y1 = 0, int(pred_dt_zarr.shape[1])
+						pdt_x0, pdt_x1 = 0, int(pred_dt_zarr.shape[2])
+					_compute_pred_dt_slab(
+						pred_zarr=pred_dt_zarr,
+						pred_path=pred_dt_path,
+						output_level_arr=dt_lv_arr,
+						output_omezarr_path=dt_omezarr_path,
+						output_level_key=str(cos_level),
+						pred_z0=base_z0 // pred_sd,
+						pred_z1=min(base_z1 // pred_sd, int(pred_dt_zarr.shape[0])),
+						pred_y0=pdt_y0,
+						pred_y1=pdt_y1,
+						pred_x0=pdt_x0,
+						pred_x1=pdt_x1,
+						out_z0=cos_oz0,
+						out_y0=cos_oy0,
+						out_x0=cos_ox0,
+						scaledown=pred_per_cos,
+						ome_chunk=oc,
+						n_levels=n_levels,
+						progress=_progress,
+					)
+				# Packed publication needs every channel ready; legacy retains its original
+				# neural inference -> external distance transform -> pyramid ordering.
+				if output_format == "compact":
+					compute_external_distance_transform()
+				_t_inference_start = time.time()
+				run_tiled_inference_3d(
+					model,
+					a_in,
+					crop_slices=(z0, z1, y0, y1, x0, x1),
+					device=torch_device,
+					model_adapter=predict_adapter,
+					output_adapter=output_adapter,
+					products=predict_adapter.model_output_products,
+					output_regions_zyx=output_regions,
+					full_output_shapes_zyx=output_shapes,
+					output_scaledown_base={
+						cos_product.name: effective_cos_sd,
+						normal_product.name: effective_other_sd,
+					},
+					tile_size=tile_size,
+					overlap=overlap,
+					border=border,
+					tmp_dir=out_dir,
+					progress=_progress,
+					temp_prefix=prefix,
+					devices=resolved_devices,
+					model_state=calibrated_state,
+					prefetch_workers=int(prefetch_workers),
+					slots_per_gpu=int(slots_per_gpu),
+					flush_workers=int(flush_workers),
+					prefetch_tiles_per_gpu=int(prefetch_tiles_per_gpu),
+					profile_pipeline=bool(profile_pipeline),
+					product_accumulator_dtype=str(product_accumulator_dtype),
+					accumulator_workers=int(accumulator_workers),
+					input_level=input_level,
+				)
+			finally:
+				del model
 				if torch_device.type == "cuda":
 					torch.cuda.empty_cache()
-			finally:
-				if owned_input_level:
-					input_level.close()
 
 		if output_format == "legacy":
 			compute_external_distance_transform()

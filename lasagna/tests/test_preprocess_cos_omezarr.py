@@ -1394,6 +1394,47 @@ class PreprocessCosOmezarrTests(unittest.TestCase):
 
 		self.assertIsNone(_predict3d_tile_eta(progress))
 
+	def test_predict3d_closes_only_its_own_input_on_setup_failure(self):
+		with tempfile.TemporaryDirectory() as td:
+			root = Path(td)
+			source = _write_zarr_array(root / "input.zarr", (8, 8, 8))
+			for owned in (True, False):
+				for phase in ("crop", "resume", "callback", "prepare"):
+					with self.subTest(owned=owned, phase=phase), InputLevel(source) as level, \
+						 mock.patch.object(level, "close", wraps=level.close) as close, \
+						 mock.patch.object(preprocess_wrapper, "InputLevel", return_value=level) as open_level, \
+						 mock.patch("gpu_pause.gpu_pause_context") as pause, \
+						 mock.patch.object(preprocess_wrapper, "_conv3d_2d_kernels_for_run", return_value=phase == "resume"), \
+						 mock.patch.object(preprocess_wrapper, "_output_chunk_has_source", return_value=True), \
+						 mock.patch("lasagna.compact_zarr.CompactOutputAdapter.prepare") as prepare:
+						callback = mock.Mock()
+						if phase == "crop":
+							expected = ValueError
+						elif phase == "resume":
+							expected = preprocess_wrapper._MPSResumeRequired
+						else:
+							expected = KeyboardInterrupt if phase == "callback" else OSError
+							error = expected(phase)
+							(callback if phase == "callback" else prepare).side_effect = error
+						with self.assertRaises(expected) as caught:
+							run_preprocess_3d(
+								input_path=str(source), input_level=None if owned else level, base_ref=str(source),
+								output_path=str(root / str(owned) / phase / "vol.zarr"), output_format="compact",
+								unet3d_checkpoint="unused.pt", device="cpu", on_output_start=callback,
+								crop_xyzwhd=(12, 12, 12, 2, 2, 2) if phase == "crop" else None,
+								tile_size=8, overlap=0, border=0, cos_scaledown=1, scaledown=2,
+								n_levels=3, ome_chunk=4,
+							)
+						if phase == "crop":
+							self.assertIn("empty crop", str(caught.exception))
+						elif phase != "resume":
+							self.assertIs(caught.exception, error)
+						pause.assert_not_called()
+						self.assertEqual(open_level.call_count, int(owned))
+						self.assertEqual(close.call_count, int(owned))
+						if not owned:
+							np.testing.assert_array_equal(level.reader[:], 1)
+
 	def test_predict3d_releases_pause_on_failure(self):
 		from lasagna.compact_zarr import CompactOutputAdapter
 
