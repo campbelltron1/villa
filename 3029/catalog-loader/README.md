@@ -38,3 +38,25 @@ The [script](reproduce.py) reconstructs only `vc_reader`. Start with [main at 1a
 A fresh fetch reproduced both trees on macOS arm64. Every exported file matched an independent local merge of the same revisions. This checks source resolution only. The four native tests do not exercise the source documents test, the full reader or rendering.
 
 The [earlier inputs and native results](https://github.com/campbelltron1/villa/tree/caea33c51e1d4e426a9ec30bad2849cd38ee0246/3029/catalog-loader) use main at `c8f498097` and #2955 at `f6bba0b5e`. To reproduce those results, run the commands above from that revision in a fresh directory.
+
+## Check HTTP cache revalidation
+
+With an installed `vc_reader` Python binding, run this separate diagnostic from here.
+It uses a temporary cache and a loopback server. Allow direct connections to
+`127.0.0.1` if you use a proxy.
+
+```sh
+python3 revalidate.py /path/to/villa/vc_reader/tests/fixtures/training/catalog.json
+```
+
+The server alternates between the PHerc0009B fixture (A) and a copy with segment
+`20250919125754` removed (B). The first case interrupts a gzip download of B.
+The probe reports whether the reader retries automatically or warns and needs
+another load. Both paths must send A's ETag again, accept a 304 without rewriting
+the cached catalog and serve the next read without another request.
+
+The other two cases download B in full, then switch the server back to A.
+With a tag on B, the last request should send B's tag. Without one, it should
+send no tag. Both cases should restore the segment. `stale B after 304` means
+the client sent A's tag while it had B on disk and kept the wrong catalog.
+This is a diagnostic, so check the printed outcomes even when it exits successfully.
