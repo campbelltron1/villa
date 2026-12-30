@@ -30,15 +30,24 @@ std::string decode(std::string body) {
     struct End { z_stream* z; ~End(){inflateEnd(z);} } end{&z};
     z.next_in=reinterpret_cast<Bytef*>(body.data());z.avail_in=body.size();
     std::string output;std::array<char,65536> block;
-    int status;
-    do {
-        z.next_out=reinterpret_cast<Bytef*>(block.data());z.avail_out=block.size();
-        status=inflate(&z,Z_NO_FLUSH);
-        if(status!=Z_OK && status!=Z_STREAM_END)throw std::runtime_error("invalid gzip catalog");
-        output.append(block.data(),block.size()-z.avail_out);
-        if(output.size()>maxBytes)throw std::runtime_error("catalog exceeds size limit");
-    }while(status!=Z_STREAM_END);
-    return output;
+    for (;;) {
+        z.next_out = reinterpret_cast<Bytef*>(block.data());
+        z.avail_out = block.size();
+        const int status = inflate(&z, Z_NO_FLUSH);
+        if (status != Z_OK && status != Z_STREAM_END) throw std::runtime_error("invalid gzip catalog");
+        output.append(block.data(), block.size() - z.avail_out);
+        if (output.size() > maxBytes) throw std::runtime_error("catalog exceeds size limit");
+        if (status != Z_STREAM_END) continue;
+
+        // inflate stops at each gzip member. Keep the size limit across all
+        // members and allow zero padding between them or at the end.
+        while (z.avail_in && *z.next_in == 0) {
+            ++z.next_in;
+            --z.avail_in;
+        }
+        if (!z.avail_in) return output;
+        if (inflateReset(&z) != Z_OK) throw std::runtime_error("cannot reset catalog decompression");
+    }
 }
 std::pair<std::string,HttpResponse> request(const std::string& url,const std::string& etag={},double timeout=60) {
     if(!std::isfinite(timeout)||timeout<=0||timeout>86400)throw std::invalid_argument("catalog timeout must be in (0, 86400] seconds");
