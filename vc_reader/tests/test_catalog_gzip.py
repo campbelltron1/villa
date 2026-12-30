@@ -1,5 +1,6 @@
 """Check the entire downloaded catalog before replacing a cached copy."""
 import gzip
+import io
 import json
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -14,10 +15,23 @@ def compress(data):
     return gzip.compress(data, mtime=0)
 
 
+def named_member(data, *, truncate=False):
+    buf = io.BytesIO()
+    with gzip.GzipFile(filename="catalog.json", fileobj=buf, mode="wb", mtime=0) as stream:
+        stream.write(data)
+    member = buf.getvalue()
+    if truncate:
+        # End inside FNAME, just before its required NUL terminator.
+        return member[:member.index(b"catalog.json") + len(b"catalog.json")]
+    return member
+
+
 @pytest.mark.parametrize("encode, valid", [
     pytest.param(lambda b: b[:-10], False, id="invalid-json"),
     pytest.param(lambda b: compress(b)[:-1], False, id="short-footer"),
     pytest.param(lambda b: compress(b) + compress(b" ")[:-1], False, id="short-second-footer"),
+    pytest.param(lambda b: compress(b) + named_member(b"", truncate=True), False, id="short-second-name"),
+    pytest.param(lambda b: compress(b[:100]) + named_member(b[100:]), True, id="named-second-member"),
     pytest.param(lambda b: compress(b) + compress(b"{}"), False, id="two-json-documents"),
     pytest.param(lambda b: compress(b[:100]) + compress(b[100:]), True, id="split-json"),
     pytest.param(lambda b: compress(b) + b"\0" * 8, True, id="zero-padding"),
