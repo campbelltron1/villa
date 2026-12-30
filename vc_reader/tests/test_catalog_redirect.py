@@ -8,7 +8,8 @@ import pytest
 from vc_reader import Catalog
 
 
-@pytest.mark.parametrize("retry_status", [200, 304, 502])
+# A transient 5xx can be retried and succeed before the cache sees a failure.
+@pytest.mark.parametrize("retry_status", [200, 304, 404, 410])
 def test_redirect_recovery(tmp_path, retry_status):
     full = (Path(__file__).parent / "fixtures/training/catalog.json").read_bytes()
     sample, segment = "PHerc0009B", "20250919125754"
@@ -37,7 +38,7 @@ def test_redirect_recovery(tmp_path, retry_status):
             if len(requests) == 3:
                 response = retry_status
             self.send_response(response)
-            self.send_header("ETag", '"1"')
+            self.send_header("ETag", '"error"' if response >= 400 else '"1"')
             body = (old if self.path.startswith("/old") else full) if response == 200 else b""
             if response != 304:
                 self.send_header("Content-Length", str(len(body)))
