@@ -21,6 +21,17 @@ from vc_reader import Catalog
     ('W/"b"', '"b"', False),
 ])
 def test_catalog_304(tmp_path, sent, returned, accepted):
+    check_304(tmp_path, sent, returned, accepted)
+
+
+@pytest.mark.parametrize("field", ["checked_at", "etag", "body_sha256", "target_sha256"])
+def test_malformed_sidecar_cannot_renew_catalog(tmp_path, field):
+    # A usable body can still serve as a fallback, but the next GET must
+    # repair the cache before it can be treated as fresh again.
+    check_304(tmp_path, '"a"', None, accepted=False, malformed=field)
+
+
+def check_304(tmp_path, tag, returned, accepted, *, malformed=None):
     original = (Path(__file__).parent / "fixtures/training/catalog.json").read_bytes()
     requests = []
 
@@ -37,8 +48,8 @@ def test_catalog_304(tmp_path, sent, returned, accepted):
                 self.end_headers()
                 return
             self.send_response(200)
-            if sent:
-                self.send_header("ETag", sent)
+            if tag:
+                self.send_header("ETag", tag)
             self.send_header("Content-Length", str(len(original)))
             self.end_headers()
             self.wfile.write(original)
@@ -56,6 +67,9 @@ def test_catalog_304(tmp_path, sent, returned, accepted):
             body = Catalog.cache_file(url, cache_dir=tmp_path)
             info = Path(str(body) + ".info.json")
             stale = dict(json.loads(info.read_bytes()), checked_at=0)
+            if malformed:
+                stale[malformed] = []
+            sent = None if malformed else tag
             info.write_text(json.dumps(stale))
             if accepted:
                 load()
