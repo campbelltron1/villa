@@ -263,6 +263,74 @@ def test_native_artifact_parameter_parity():
         assert Artifact.from_json(raw).level == _catalog.parse_artifacts([raw])[0].level
 
 
+def test_replacing_a_catalog_without_an_etag_drops_the_old_validator(tmp_path):
+    import http.server
+    import threading
+    from pathlib import Path
+
+    original = (Path(__file__).resolve().parent / 'fixtures/training/catalog.json').read_bytes()
+    data = json.loads(original)
+    segment = '20250919125754'
+    del data['samples']['PHerc0009B']['segments'][segment]
+    replacement = json.dumps(data).encode()
+    tag = '"original"'
+    requests = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            requests.append(self.headers.get('If-None-Match'))
+            if len(requests) == 2:
+                # A new representation arrives without an ETag.
+                body = replacement
+                self.send_response(200)
+            elif requests[-1] == tag:
+                self.send_response(304)
+                self.send_header('ETag', tag)
+                self.end_headers()
+                return
+            else:
+                body = original
+                self.send_response(200)
+                self.send_header('ETag', tag)
+            self.send_header('Content-Length', str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    with http.server.HTTPServer(('127.0.0.1', 0), Handler) as server:
+        thread = threading.Thread(target=server.serve_forever)
+        thread.start()
+        try:
+            url = f'http://127.0.0.1:{server.server_port}/catalog.json'
+
+            def has_segment(refresh):
+                catalog = Catalog.load(url, cache_dir=tmp_path, refresh=refresh, timeout=5)
+                return segment in catalog.raw['samples']['PHerc0009B']['segments']
+
+            assert has_segment(False)
+            assert not has_segment(True)
+            assert has_segment(True)
+            assert has_segment(False)
+            assert requests == [None, tag, None]
+
+            # A second writer replaces the catalog while the first writer's
+            # tag remains. File size alone cannot establish a match.
+            body = Catalog.cache_file(url, cache_dir=tmp_path)
+            other = original.replace(segment.encode(), b'20250919125755')
+            assert other != original and len(other) == len(original)
+            body.write_bytes(other)
+            assert not has_segment(False)
+            assert has_segment(True)
+            assert has_segment(True)
+            assert has_segment(False)
+            assert requests == [None, tag, None, None, tag]
+        finally:
+            server.shutdown()
+            thread.join()
+
+
 def test_a_downloaded_catalog_loads_when_its_cache_cannot_be_written(tmp_path):
     import http.server, threading
     from pathlib import Path

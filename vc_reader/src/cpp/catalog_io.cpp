@@ -10,6 +10,7 @@
 #include <mutex>
 #include <sstream>
 #include <thread>
+#include <tuple>
 namespace vcr::catalog {
 std::filesystem::path defaultCatalogCacheDir() {
     const auto env=[](const char* name){const char* v=std::getenv(name);return std::string(v?v:"");};
@@ -40,15 +41,19 @@ std::string decode(std::string body) {
     }while(status!=Z_STREAM_END);
     return output;
 }
-std::pair<std::string,HttpResponse> request(const std::string& url,const std::string& etag={},double timeout=60) {
+std::pair<std::string,HttpResponse> request(
+    const std::string& url, const std::string& etag, double timeout, std::string& targetHash) {
     if(!std::isfinite(timeout)||timeout<=0||timeout>86400)throw std::invalid_argument("catalog timeout must be in (0, 86400] seconds");
     HttpOptions options;options.request_timeout_ms=std::max(1L,long(timeout*1000));options.retries=0;
     auto& client=*httpClient(options);std::string body;
     std::vector<std::pair<std::string,std::string>> headers;
     if(!etag.empty())headers.emplace_back("If-None-Match",etag);
+    std::string target;
     const auto response=client.get_stream(url,[&]{body.clear();},[&](const char* p,size_t n){
         if(n>maxBytes-body.size())throw std::runtime_error("catalog exceeds size limit");body.append(p,n);
-    },headers);
+    }, headers, 200, {}, &target);
+    // The final URL can contain signed query parameters. Keep only a digest.
+    targetHash = target.empty() ? std::string{} : to_hex(Sha256::of(target));
     if(response.status==404)throw std::runtime_error("catalog not found: "+url);
     return {decode(std::move(body)),response};
 }
@@ -69,14 +74,46 @@ CatalogLoadResult loadCatalog(const std::string& source,const CatalogLoadOptions
     nlohmann::json info=nlohmann::json::object();
     const auto now=std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count();
     const auto infoPath=utf8String(options.cacheFile)+".info.json";
+    std::string validator, bodyHash, cachedTarget;
     if(!options.cacheFile.empty())try {
         info=nlohmann::json::parse(readCatalogFile(utf8Path(infoPath)));
-        if(info.value("source",std::string{})==source)cached=loadOpenDataManifestFile(options.cacheFile,source);
+        if(info.value("source",std::string{})==source) {
+            const auto bytes = readCatalogFile(options.cacheFile);
+            cached = parseOpenDataManifest(bytes,source);
+            if(!options.refresh && now-info.value("checked_at",0.)<options.maxAgeSeconds)
+                return {*cached,true,true,{}};
+            // The body and sidecar are replaced separately. A concurrent writer
+            // can leave a valid ETag next to a different catalog.
+            if(info.contains("body_sha256")) {
+                bodyHash = to_hex(Sha256::of(bytes));
+                cachedTarget = info.value("target_sha256", std::string{});
+                if (!cachedTarget.empty() && info["body_sha256"] == bodyHash)
+                    validator = info.value("etag", std::string{});
+            }
+        }
     }catch(const std::exception&){}
-    if(cached&&!options.refresh&&now-info.value("checked_at",0.)<options.maxAgeSeconds)return {*cached,true,true,{}};
     try {
-        auto [body,response]=request(source,cached?info.value("etag",std::string{}):std::string{},options.timeoutSeconds);
-        if(response.status==304&&!cached)throw std::runtime_error("catalog returned 304 without cached content");
+        std::string targetHash;
+        const auto started = std::chrono::steady_clock::now();
+        auto [body,response] = request(source, validator, options.timeoutSeconds, targetHash);
+        // Two different destinations can both have ETag "1". A 304 from the
+        // second cannot validate the first. Retry once within the original timeout.
+        if (response.status == 304 && !validator.empty() && targetHash != cachedTarget) {
+            const std::chrono::duration<double> elapsed = std::chrono::steady_clock::now() - started;
+            const double remaining = options.timeoutSeconds - elapsed.count();
+            if (remaining <= 0) throw std::runtime_error("catalog refresh timed out after redirect");
+            validator.clear();
+            std::tie(body, response) = request(source, validator, remaining, targetHash);
+        }
+        if (response.status == 304) {
+            if (validator.empty())
+                throw std::runtime_error("catalog returned 304 without a validator");
+            // A weak response can confirm a strong tag with the same opaque
+            // value. Never promote a weak tag to a strong one on a 304.
+            if (!response.etag.empty() && response.etag != validator &&
+                !(validator.front() == '"' && response.etag == "W/" + validator))
+                throw std::runtime_error("catalog returned 304 with a different ETag");
+        }
         auto manifest=response.status==304?*cached:parseOpenDataManifest(body,source);
         std::string warning;
         // A 304 confirms the body already in the cache file.
@@ -88,7 +125,15 @@ CatalogLoadResult loadCatalog(const std::string& source,const CatalogLoadOptions
                 atomic_write(utf8String(options.cacheFile), reinterpret_cast<const std::uint8_t*>(body.data()), body.size());
                 onDisk=true;
             }
-            const auto infoText = nlohmann::json{{"source",source},{"checked_at",now},{"etag",response.etag.empty()?info.value("etag",std::string{}):response.etag}}.dump();
+            // Only a 304 keeps the old body and can reuse its validator.
+            const auto etag = response.status == 304 && response.etag.empty()
+                ? validator : response.etag;
+            nlohmann::json metadata{{"source",source},{"checked_at",now},{"etag",etag}};
+            if (!etag.empty() && !targetHash.empty()) {
+                metadata["body_sha256"] = response.status == 304 ? bodyHash : to_hex(Sha256::of(body));
+                metadata["target_sha256"] = targetHash;
+            }
+            const auto infoText = metadata.dump();
             atomic_write(infoPath, reinterpret_cast<const std::uint8_t*>(infoText.data()), infoText.size());
         }catch(const std::exception& e){if(cached&&!onDisk)throw;warning=std::string("catalog not cached: ")+e.what();}
         return {std::move(manifest),response.status==304,onDisk,std::move(warning)};

@@ -381,11 +381,13 @@ public:
     HttpResponse get_stream(const std::string& url, std::function<void()> reset,
                             std::function<void(const char*, std::size_t)> write,
                             const std::vector<std::pair<std::string, std::string>>& extra = {}, long body_status = 200,
-                            std::function<void(const HttpResponse&)> begin_body = {})
+                            std::function<void(const HttpResponse&)> begin_body = {},
+                            std::string* effective_url = nullptr)
     {
+        if (effective_url) effective_url->clear();
         if (sftp::isSftpUrl(url))
             return get_sftp(url, reset, write, extra, body_status, begin_body);
-        return perform("GET", url, reset, std::move(write), extra, body_status, std::move(begin_body), nullptr, 0);
+        return perform("GET", url, reset, std::move(write), extra, body_status, std::move(begin_body), nullptr, 0, false, effective_url);
     }
 
     // PUT `size` bytes to `url`, with the retries of a read: replacing an object is
@@ -444,7 +446,7 @@ private:
                          std::function<void(const char*, std::size_t)> write,
                          const std::vector<std::pair<std::string, std::string>>& extra, long body_status,
                          std::function<void(const HttpResponse&)> begin_body, const void* upload, std::size_t upload_size,
-                         bool any_status = false)
+                         bool any_status = false, std::string* effective_url = nullptr)
     {
         Lease lease(*this, requestOrigin(url));
         CURL* h = lease.handle;
@@ -536,6 +538,13 @@ private:
                 long status = 0;
                 curl_easy_getinfo(h, CURLINFO_RESPONSE_CODE, &status);
                 transfer.response.status = status;
+                if (effective_url) {
+                    char* url_after_redirects = nullptr;
+                    if (curl_easy_getinfo(h, CURLINFO_EFFECTIVE_URL, &url_after_redirects) == CURLE_OK && url_after_redirects)
+                        *effective_url = url_after_redirects;
+                    else
+                        effective_url->clear();
+                }
                 if (any_status && status != 429 && status < 500)
                     return transfer.response;
                 if (status == body_status || status == 304 || status == 404 || (!get && status / 100 == 2))
