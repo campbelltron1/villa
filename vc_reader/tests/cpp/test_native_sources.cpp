@@ -152,6 +152,23 @@ void testIndex()
     require(matches.visible().size() == 2, "b level 0 and a level 1");
     require(matches.visible()[0].volume.id() == "a" && matches.visible()[0].level == 1, "ordered");
     rejects([&] { return atResolution(scroll.volumes(), -1); }, "negative resolution");
+
+    const auto candidate = matches.visible()[1];
+    OpenedGrid grid;
+    grid.registration = candidate.source.registration;
+    auto& registration = std::get<VolumeRegistration>(*grid.registration);
+    registration.affine = VolumeTransform{Affine::blockReduced(1), {}};
+    require(candidate.verifiedAgainst(grid).verified, "matching volume registration");
+    registration.volumeId = "old";
+    rejects([&] { return candidate.verifiedAgainst(grid); }, "another volume at the same spacing");
+
+    grid.storageUnits = "micrometer";
+    grid.storageFromArray = VolumeTransform{Affine::scale(8), {}};
+    registration.volumeId = "b";
+    registration.sampleId = "other";
+    rejects([&] { return candidate.verifiedAgainst(grid); }, "another sample with the same volume ID");
+    grid.registration.reset();
+    require(candidate.verifiedAgainst(grid).verified, "physical spacing without registration");
 }
 
 void testOverlays()

@@ -871,11 +871,13 @@ ResolutionCandidate ResolutionCandidate::verifiedAgainst(const OpenedGrid& grid)
         }
         return spacing;
     };
+    const auto* registration = grid.registration ? std::get_if<VolumeRegistration>(&*grid.registration) : nullptr;
+    if (registration && (registration->sampleId != volume.sampleId() || registration->volumeId != volume.id()))
+        bad("storage registration contradicts catalog sample or volume");
     Vec3 spacing;
     if (grid.storageFromArray && grid.storageUnits == "micrometer") {
         spacing = columns(grid.storageFromArray->forward, 1);
     } else {
-        const auto* registration = grid.registration ? std::get_if<VolumeRegistration>(&*grid.registration) : nullptr;
         if (!registration || !registration->affine) bad("storage has no verifiable volume grid");
         spacing = columns(registration->affine->forward, volume.pixelSizeUm().value_or(0));
     }
