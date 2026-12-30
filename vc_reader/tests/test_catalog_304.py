@@ -72,3 +72,53 @@ def test_catalog_304(tmp_path, sent, returned, accepted):
         finally:
             server.shutdown()
             thread.join()
+
+
+def test_delayed_304_cannot_validate_a_replacement(tmp_path):
+    original = (Path(__file__).parent / "fixtures/training/catalog.json").read_bytes()
+    other = original.replace(b"20250919125754", b"20250919125755")
+    assert other != original and len(other) == len(original)
+    tag = '"original"'
+    requests = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            requests.append(self.headers.get("If-None-Match"))
+            if requests[-1] == tag:
+                if len(requests) == 2:
+                    # Replace the file after the client chose its validator, before
+                    # the 304 can renew it. The response only confirms the old bytes.
+                    replacement = tmp_path / "replacement.json"
+                    replacement.write_bytes(other)
+                    replacement.replace(body)
+                self.send_response(304)
+                self.end_headers()
+                return
+            self.send_response(200)
+            self.send_header("ETag", tag)
+            self.send_header("Content-Length", str(len(original)))
+            self.end_headers()
+            self.wfile.write(original)
+
+    with HTTPServer(("127.0.0.1", 0), Handler) as server:
+        url = f"http://127.0.0.1:{server.server_port}/catalog.json"
+        body = Catalog.cache_file(url, cache_dir=tmp_path)
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02})
+        thread.start()
+        try:
+            def refresh():
+                return Catalog.load(url, cache_dir=tmp_path, refresh=True, timeout=5)
+
+            refresh()
+            refresh()
+            assert requests == [None, tag] and body.read_bytes() == other
+            restored = refresh()
+            assert requests == [None, tag, None]
+            assert body.read_bytes() == original
+            assert "20250919125754" in restored.raw["samples"]["PHerc0009B"]["segments"]
+        finally:
+            server.shutdown()
+            thread.join()
