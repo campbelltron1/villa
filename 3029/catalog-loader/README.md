@@ -104,3 +104,20 @@ ordinary load skipped the server. If the report also says `refresh kept B`,
 the reader sent A's tag for B. Even a forced refresh then missed segment
 `20250919125754`. Use a new cache directory as above. Omit `--strict` to
 report all cases without failing on accepted invalid responses.
+
+### Check a moving catalog URL
+
+```sh
+python3 redirects.py --strict /path/to/villa/vc_reader/tests/fixtures/training/catalog.json
+```
+
+The loopback server changes where `/current.json` points. The old file
+lacks segment `20250919125754`. The new file contains it. Each file has
+its own revision counter, so both can have ETag `"1"`. The server returns
+304 only when the request tag matches the file it actually serves.
+
+The probe compares `refresh=True` with a cold load of the same URL. It also
+checks the cached bytes and a fresh read without network traffic. A 304
+followed by a missing segment means the reader reused the previous file.
+The controls keep the destination fixed or give the new file a different
+tag. Omit `--strict` to see the results without failing on stale refreshes.
